@@ -1,0 +1,922 @@
+use crate::{
+    app::{Action, App, ListCommand, Overlay, Prompt},
+    model::{demo, Axis, Board, Store, Workspace},
+    ui,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{
+    backend::TestBackend,
+    layout::{Position, Rect},
+    style::Color,
+    Terminal,
+};
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+fn key(app: &mut App, screen: Rect, code: KeyCode) {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE), &app.view(screen));
+    app.fit(&app.view(screen));
+}
+
+#[test]
+fn adding_to_long_list_scrolls_and_cancel_keeps_board_intact() {
+    let screen = Rect::new(0, 0, 34, 18);
+    let mut app = App::new(demo(), None);
+    let id = app.focus.unwrap();
+    let old = app.board().clone();
+    app.fit(&app.view(screen));
+    key(&mut app, screen, KeyCode::Char('n'));
+    app.paste("Draft title");
+    assert_eq!(app.draft.as_ref().map(|draft| draft.list), Some(id));
+    let view = app.view(screen);
+    assert_eq!(
+        app.lists[&id].top,
+        view.stack(id).max_scroll(view.pane(id).unwrap())
+    );
+    assert_eq!(app.board(), &old);
+    key(&mut app, screen, KeyCode::Esc);
+    assert!(app.draft.is_none());
+    assert_eq!(app.board(), &old);
+    key(&mut app, screen, KeyCode::Char('n'));
+    app.paste("Added");
+    key(&mut app, screen, KeyCode::Enter);
+    assert_eq!(app.board().lists[0].cards.last().unwrap().title, "Added");
+    assert_eq!(app.lists[&id].row, old.lists[0].cards.len());
+}
+
+#[test]
+fn pane_borders_share_edges_in_mixed_layout() -> io::Result<()> {
+    let mut app = App::new(demo(), None);
+    let current = app.workspace.current();
+    let lists = &mut app.workspace.boards[current].lists;
+    lists[1].stacked = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 32))?;
+    let view = app.view(Rect::new(0, 0, 100, 32));
+    app.fit(&view);
+    let [a, b, c] = [view.panes[0].area, view.panes[1].area, view.panes[2].area];
+    assert_eq!(a.bottom(), b.y);
+    assert_eq!(a.right(), c.x);
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    let buf = terminal.backend().buffer();
+    let divider = a.right() as u16;
+    assert_eq!(view.width, 100);
+    assert_eq!(buf.cell((0, view.area.y)).unwrap().symbol(), "╭");
+    assert_eq!(buf.cell((divider, view.area.y)).unwrap().symbol(), "┬");
+    assert_eq!(
+        buf.cell((divider, view.area.y + b.y as u16))
+            .unwrap()
+            .symbol(),
+        "┤"
+    );
+    app.workspace.boards[current].axis = Axis::Vertical;
+    let view = app.view(Rect::new(0, 0, 100, 32));
+    assert_eq!(view.panes[0].area.right(), view.panes[1].area.x);
+    assert_eq!(view.panes[0].area.bottom(), view.panes[2].area.y);
+    Ok(())
+}
+
+#[test]
+fn legend_appears_on_hover_and_narrow_controls_fit() -> io::Result<()> {
+    let mut app = App::new(demo(), None);
+    let mut terminal = Terminal::new(TestBackend::new(34, 18))?;
+    let view = app.view(Rect::new(0, 0, 34, 18));
+    app.fit(&view);
+    let screen = Rect::new(0, 0, 34, 18);
+    terminal.draw(|frame| {
+        let hits = ui::draw(frame, &mut app, &view);
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::TopMenu)));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Help)));
+    })?;
+    assert!(!format!("{}", terminal.backend()).contains("In progress"));
+    key(&mut app, screen, KeyCode::Char('m'));
+    terminal.draw(|frame| {
+        let hits = ui::draw(frame, &mut app, &view);
+        let legend = hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Command(3)))
+            .unwrap()
+            .0;
+        app.mouse = Some(Position::new(legend.x + 1, legend.y));
+    })?;
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    assert!(format!("{}", terminal.backend()).contains("In progress"));
+    Ok(())
+}
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> io::Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "terban-test-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn json_migrates_legacy_cards_and_reopens_the_latest_board() -> io::Result<()> {
+    let root = Temp::new()?;
+    let legacy = root.0.join("legacy.json");
+    fs::write(
+        &legacy,
+        r#"{
+        "title":"Legacy","lists":[
+            {"id":1,"title":"Work","width":32,"cards":[{"id":2,"title":"Ship","status":"done","labels":null}]},
+            {"id":3,"title":"Custom","width":50,"cards":[]}
+        ],
+        "archive":null
+    }"#,
+    )?;
+    let path = root.0.join(".terban/boards.json");
+    let (store, mut workspace) = Store::open(&path, Some(&legacy))?;
+    assert_eq!(workspace.boards[0].lists[0].cards[0].title, "Ship");
+    assert_eq!(workspace.boards[0].lists[0].fixed_width, None);
+    assert_eq!(workspace.boards[0].lists[1].fixed_width, Some(50));
+    assert_eq!(workspace.boards[0].visible_lists().count(), 2);
+    assert!(Store::open(&path, None).is_err());
+    let recent = workspace.add_board("Personal".into());
+    workspace.recent = recent;
+    workspace.settings.cycle_theme(1);
+    workspace.settings.list_background = Some([46, 40, 35]);
+    workspace.boards[0].lists[0].collapsed = true;
+    let saved_settings = workspace.settings.clone();
+    store.save(&workspace)?;
+    drop(store);
+    let (_, workspace) = Store::open(&path, Some(&legacy))?;
+    assert_eq!(workspace.boards.len(), 2);
+    assert_eq!(workspace.settings, saved_settings);
+    assert!(workspace.boards[0].lists[0].collapsed);
+    assert_eq!(workspace.boards[workspace.current()].title, "Personal");
+    assert_eq!(workspace.boards[0].lists[1].fixed_width, Some(50));
+    assert!(workspace.boards[workspace.current()].lists.is_empty());
+    assert!(!fs::read_to_string(&legacy)?.contains("Personal"));
+    Ok(())
+}
+
+#[test]
+fn fresh_board_has_no_lists() {
+    let app = App::new(Workspace::new(Board::new(1, "New".into())), None);
+    assert!(app.board().lists.is_empty());
+    assert!(app.focus.is_none());
+}
+
+#[test]
+fn auto_widths_fill_the_terminal_and_overflow_pans() -> io::Result<()> {
+    let screen = Rect::new(0, 0, 110, 24);
+    let mut app = App::new(demo(), None);
+    let view = app.view(screen);
+    assert_eq!(view.width, 110);
+    assert!(view.horizontal_scroll().is_none());
+    let id = app.focus.unwrap();
+    key(&mut app, screen, KeyCode::Char('+'));
+    let fixed = app.view(screen).pane(id).unwrap().area.w;
+    assert_eq!(fixed, view.pane(id).unwrap().area.w + 4);
+    assert_eq!(
+        app.view(Rect::new(0, 0, 160, 24)).pane(id).unwrap().area.w,
+        fixed
+    );
+    key(&mut app, screen, KeyCode::Char('0'));
+    assert_eq!(app.view(screen).width, 110);
+    let current = app.workspace.current();
+    for number in 1..=3 {
+        app.workspace.boards[current].add_list(format!("List {number}"));
+    }
+
+    let view = app.view(screen);
+    let bar = view.horizontal_scroll().unwrap();
+    app.fit(&view);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let mut hits = Vec::new();
+    terminal.draw(|frame| {
+        hits = ui::draw(frame, &mut app, &view);
+    })?;
+    let position = (bar.track.x + 1, bar.track.y);
+    app.mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), position),
+        &view,
+        &hits,
+        screen,
+    );
+    app.mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            (bar.track.right(), position.1),
+        ),
+        &view,
+        &hits,
+        screen,
+    );
+    assert_eq!(app.pan.0, view.width - i32::from(screen.width));
+    Ok(())
+}
+
+#[test]
+fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
+    let mut board = Board::new(1, "Board".into());
+    board.add_list("List".into());
+    for title in ["Short title", "With more card content"] {
+        let id = board.id();
+        board.lists[0].cards.push(crate::model::Card {
+            id,
+            title: title.into(),
+            ..Default::default()
+        });
+    }
+    board.lists[0].cards[0].labels = vec!["qa".into(), "ops".into()];
+    board.lists[0].cards[1]
+        .labels
+        .push("release planning notes".into());
+    board.lists[0].cards[1].expanded = true;
+    board.lists[0].cards[1].notes =
+        "First line\nSecond line with text that wraps on narrow terminals".into();
+    let mut app = App::new(Workspace::new(board), None);
+    let screen = Rect::new(0, 0, 55, 24);
+    let initial = app.view(screen);
+    assert_eq!(
+        initial.stack(initial.panes[0].id).items[1].lines.tags.len(),
+        1
+    );
+    key(&mut app, screen, KeyCode::Char(' '));
+    assert!(!app.board().lists[0].cards[0].expanded);
+    key(&mut app, screen, KeyCode::Down);
+    let view = app.view(screen);
+    let pane = view.panes[0];
+    let stack = view.stack(pane.id);
+    assert_eq!(stack.items[0].height, 3);
+    assert_eq!(stack.items[1].height, 9);
+    assert!(
+        app.view(Rect::new(0, 0, 100, 24)).stack(pane.id).items[1].height < stack.items[1].height
+    );
+    app.fit(&view);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    let buf = terminal.backend().buffer();
+    let x = pane.body().x as u16;
+    let y = pane.body().y as u16 + view.area.y;
+    let border = buf.cell((x, y)).unwrap();
+    let inside = buf.cell((x + 1, y + 1)).unwrap();
+    assert_eq!(border.symbol(), "╭");
+    assert_eq!(border.bg, Color::Rgb(28, 29, 33));
+    assert_eq!(inside.bg, border.bg);
+    assert_eq!(stack.items[1].start, stack.items[0].end());
+    assert_eq!(buf.cell((x - 1, y + 1)).unwrap().symbol(), " ");
+    let inline_x = x + 2 + (pane.body().w - 4) as u16 - 10;
+    let inline = (inline_x..inline_x + 10)
+        .map(|column| buf.cell((column, y + 1)).unwrap().symbol())
+        .collect::<String>();
+    assert_eq!(inline, " qa   ops ");
+    assert_eq!(buf.cell((inline_x + 4, y + 1)).unwrap().bg, border.bg);
+    let tag_y = y + stack.items[1].start as u16 + 3;
+    let chip = (x + 2..x + 26)
+        .map(|column| {
+            let cell = buf.cell((column, tag_y)).unwrap();
+            assert_eq!(cell.bg, Color::Rgb(44, 46, 52));
+            cell.symbol()
+        })
+        .collect::<String>();
+    assert_eq!(chip, " release planning notes ");
+    let cap = buf.cell((x + 2, tag_y - 1)).unwrap();
+    assert_eq!(cap.symbol(), "▄");
+    assert_eq!(cap.bg, border.bg);
+    assert_eq!(cap.fg, buf.cell((x + 2, tag_y)).unwrap().bg);
+    assert_eq!(buf.cell((x + 2, tag_y - 2)).unwrap().symbol(), "W");
+    let margin = buf.cell((x + 3, tag_y + 1)).unwrap();
+    assert_eq!(margin.symbol(), " ");
+    assert_eq!(margin.bg, border.bg);
+    assert_eq!(buf.cell((x - 1, y)).unwrap().bg, border.bg);
+    assert_eq!(border.fg, Color::Rgb(139, 151, 166));
+    assert_eq!(buf.cell((x - 1, tag_y - 2)).unwrap().symbol(), "▾");
+    assert_eq!(buf.cell((0, screen.height - 1)).unwrap().bg, Color::Reset);
+    assert_eq!(
+        buf.cell((screen.width - 1, screen.height - 1))
+            .unwrap()
+            .symbol(),
+        "┘"
+    );
+    key(&mut app, screen, KeyCode::Char(' '));
+    key(&mut app, screen, KeyCode::Up);
+    let collapsed = app.view(screen);
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &collapsed);
+    })?;
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf.cell((x + 2, tag_y - 2)).unwrap().symbol(), "W");
+    assert_eq!(buf.cell((x + 2, tag_y - 1)).unwrap().symbol(), "▄");
+    let chip = (x + 2..x + 26)
+        .map(|column| buf.cell((column, tag_y)).unwrap().symbol())
+        .collect::<String>();
+    assert_eq!(chip, " release planning notes ");
+    key(&mut app, screen, KeyCode::Down);
+    key(&mut app, screen, KeyCode::Char(' '));
+    key(&mut app, screen, KeyCode::Up);
+    app.workspace.boards[0].lists[0].cards[1].notes =
+        format!("{}Last line", "A scrollable line\n".repeat(24));
+    let view = app.view(screen);
+    app.fit(&view);
+    let pane = view.panes[0];
+    let bottom = pane.scroll_button(true);
+    app.mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            (bottom.x as u16, view.area.y + bottom.y as u16),
+        ),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    app.fit(&view);
+    assert_eq!(
+        app.lists[&pane.id].top,
+        view.stack(pane.id).max_scroll(pane)
+    );
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    assert!(format!("{}", terminal.backend()).contains("Last line"));
+    Ok(())
+}
+
+#[test]
+fn double_click_renames_only_the_title_and_keeps_drag_separate() {
+    let screen = Rect::new(0, 0, 120, 30);
+    let mut app = App::new(demo(), None);
+    let view = app.view(screen);
+    app.fit(&view);
+    let pane = view.panes[0];
+    let body = pane.body();
+    let position = (body.x as u16 + 2, view.area.y + body.y as u16 + 1);
+    let original = app.board().lists[0].cards[0].clone();
+    for _ in 0..2 {
+        app.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), position),
+            &view,
+            &Vec::new(),
+            screen,
+        );
+        app.mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), position),
+            &view,
+            &Vec::new(),
+            screen,
+        );
+    }
+    assert_eq!(app.draft.as_ref().unwrap().card, Some(original.id));
+    assert!(app.overlay.is_none());
+    app.key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &view,
+    );
+    app.paste("Renamed");
+    key(&mut app, screen, KeyCode::Enter);
+    let mut expected = original;
+    expected.title = "Renamed".into();
+    assert_eq!(app.board().lists[0].cards[0], expected);
+    assert!(app.draft.is_none());
+    let view = app.view(screen);
+    app.mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), position),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    app.mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            (position.0 + 2, position.1),
+        ),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    app.mouse(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            (position.0 + 2, position.1),
+        ),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    assert!(app.draft.is_none());
+
+    let current = app.workspace.current();
+    let list = &mut app.workspace.boards[current].lists[0];
+    list.cards[0].labels = vec!["A long tag below the title".into()];
+    list.cards[1].labels.clear();
+    let target = list.cards[1].id;
+    let view = app.view(screen);
+    let row = view.stack(pane.id).items[1].end() - 1;
+    let position = (body.x as u16 + 2, view.area.y + (body.y + row) as u16);
+    for click in 0..2 {
+        let view = app.view(screen);
+        app.fit(&view);
+        if click == 1 {
+            assert_eq!(view.stack(pane.id).row_at(row), Some(1));
+        }
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.mouse(mouse(kind, position), &view, &Vec::new(), screen);
+        }
+    }
+    assert_eq!(app.draft.as_ref().unwrap().card, Some(target));
+}
+
+fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn list_actions_target_the_opened_list_and_support_undo() -> io::Result<()> {
+    let screen = Rect::new(0, 0, 100, 24);
+    let mut app = App::new(demo(), None);
+    let first = app.board().lists[0].id;
+    let target = app.board().lists[1].id;
+    let cards = app.board().lists[1].cards.clone();
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let mut click = |app: &mut App, matches: &dyn Fn(Action) -> bool| -> io::Result<()> {
+        let view = app.view(screen);
+        app.fit(&view);
+        let mut hits = Vec::new();
+        terminal.draw(|frame| hits = ui::draw(frame, app, &view))?;
+        let (rect, _) = hits.iter().find(|(_, action)| matches(*action)).unwrap();
+        app.mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                (rect.right() - 1, rect.y),
+            ),
+            &view,
+            &hits,
+            screen,
+        );
+        Ok(())
+    };
+    let open_target = |action| matches!(action, Action::OpenListActions(id) if id == target);
+
+    assert_eq!(app.focus, Some(first));
+    click(&mut app, &open_target)?;
+    key(&mut app, screen, KeyCode::Enter);
+    assert!(
+        matches!(app.overlay, Some(Overlay::Prompt(Prompt::RenameList(id), _)) if id == target)
+    );
+    app.key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &app.view(screen),
+    );
+    app.paste("Ready");
+    key(&mut app, screen, KeyCode::Enter);
+    assert_eq!(app.board().lists[1].title, "Ready");
+
+    key(&mut app, screen, KeyCode::Char('M'));
+    click(&mut app, &|action| {
+        matches!(action, Action::RunListCommand(ListCommand::Pin))
+    })?;
+    assert!(app.board().lists[1].pinned);
+    click(&mut app, &open_target)?;
+    click(&mut app, &|action| {
+        matches!(action, Action::RunListCommand(ListCommand::Collapse))
+    })?;
+    assert!(app.board().lists[1].collapsed);
+    click(&mut app, &open_target)?;
+    click(&mut app, &|action| {
+        matches!(action, Action::RunListCommand(ListCommand::Collapse))
+    })?;
+    assert!(!app.board().lists[1].collapsed);
+    click(&mut app, &open_target)?;
+    click(&mut app, &|action| {
+        matches!(action, Action::RunListCommand(ListCommand::Hide))
+    })?;
+    assert!(app.view(screen).pane(target).is_none());
+    key(&mut app, screen, KeyCode::Char('z'));
+    assert!(app.view(screen).pane(target).is_some());
+
+    let view = app.view(screen);
+    let title = view.pane(target).unwrap().area;
+    let position = (
+        (title.x + 4 - app.pan.0) as u16,
+        view.area.y + (title.y + 1 - app.pan.1) as u16,
+    );
+    app.mouse(
+        mouse(MouseEventKind::Down(MouseButton::Right), position),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    click(&mut app, &|action| {
+        matches!(action, Action::RunListCommand(ListCommand::Delete))
+    })?;
+    assert!(app.overlay.is_none());
+    assert!(app.board().list(target).is_none());
+    key(&mut app, screen, KeyCode::Char('z'));
+    let restored = &app.board().lists[1];
+    assert_eq!(restored.id, target);
+    assert_eq!(restored.title, "Ready");
+    assert!(restored.pinned);
+    assert_eq!(restored.cards, cards);
+    Ok(())
+}
+
+#[test]
+fn fit_screen_clears_manual_widths_and_balances_lists() {
+    let screen = Rect::new(0, 0, 120, 30);
+    let mut app = App::new(demo(), None);
+    key(&mut app, screen, KeyCode::Char('+'));
+    let fixed = app.board().lists[0].fixed_width.unwrap();
+    assert!(app.board().resize_layout.is_some());
+    key(&mut app, screen, KeyCode::Char('C'));
+    assert!(app.board().resize_layout.is_none());
+    assert_eq!(app.board().lists[0].fixed_width, Some(fixed));
+    assert_eq!(app.view(screen).panes[0].area.w, i32::from(fixed));
+    key(&mut app, screen, KeyCode::Char('F'));
+    assert!(app.board().resize_layout.is_none());
+    assert!(app
+        .board()
+        .lists
+        .iter()
+        .all(|list| list.fixed_width.is_none()));
+    let view = app.view(screen);
+    let widths: Vec<_> = view.panes.iter().map(|pane| pane.area.w).collect();
+    assert_eq!(view.width, i32::from(screen.width));
+    assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+}
+
+#[test]
+fn grid_aligns_columns_and_resizes_them_together() {
+    let screen = Rect::new(0, 0, 100, 30);
+    let mut board = Board::new(1, "Grid".into());
+    for index in 1..=5 {
+        board.add_list(format!("List {index}"));
+    }
+    let mut app = App::new(Workspace::new(board), None);
+    for axis in [Axis::Vertical, Axis::Grid] {
+        key(&mut app, screen, KeyCode::Char('v'));
+        assert_eq!(app.board().axis, axis);
+    }
+    let view = app.view(screen);
+    let [a, b, c, d, e] = view.panes[..] else {
+        panic!("expected two grid rows");
+    };
+    assert_eq!(view.width, 100);
+    assert_eq!(a.area.right(), b.area.x);
+    assert_eq!(b.area.right(), c.area.x);
+    assert_eq!(a.area.bottom(), d.area.y);
+    assert_eq!(a.area.x, d.area.x);
+    assert_eq!(b.area.x, e.area.x);
+    assert_eq!(a.area.w, d.area.w);
+    assert_eq!(view.adjacent(a.id, 0, 1), Some(d.id));
+
+    key(&mut app, screen, KeyCode::Char('+'));
+    let resized = app.view(screen);
+    assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w + 4);
+    assert_eq!(resized.pane(d.id).unwrap().area.w, a.area.w + 4);
+    assert_eq!(resized.pane(b.id).unwrap().area.x, b.area.x + 4);
+    assert_eq!(resized.pane(e.id).unwrap().area.x, e.area.x + 4);
+    assert!(resized.horizontal_scroll().is_some());
+    key(&mut app, screen, KeyCode::Char('0'));
+    assert_eq!(app.view(screen).width, 100);
+    let narrow = app.view(Rect::new(0, 0, 34, 18));
+    assert!(narrow.panes.iter().all(|pane| pane.area.x == 0));
+    assert!(narrow.clamp((0, 100)).1 > 0);
+}
+
+#[test]
+fn list_picker_filters_by_board_and_saves_the_selection() -> io::Result<()> {
+    let root = Temp::new()?;
+    let path = root.0.join("boards.json");
+    let (store, _) = Store::open(&path, None)?;
+    let mut workspace = demo();
+    let other = workspace.add_board("Other".into());
+    workspace
+        .boards
+        .iter_mut()
+        .find(|board| board.id == other)
+        .unwrap()
+        .add_list("Always visible".into());
+    let mut app = App::new(workspace, Some(store));
+    let screen = Rect::new(0, 0, 34, 18);
+    let first = app.board().lists[0].id;
+    let second = app.board().lists[1].id;
+    let third = app.board().lists[2].id;
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let click = |app: &mut App,
+                 terminal: &mut Terminal<TestBackend>,
+                 matching: fn(Action) -> bool|
+     -> io::Result<()> {
+        let view = app.view(screen);
+        app.fit(&view);
+        let mut hits = Vec::new();
+        terminal.draw(|frame| hits = ui::draw(frame, app, &view))?;
+        let (target, _) = hits.iter().find(|(_, action)| matching(*action)).unwrap();
+        app.mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                (target.x, target.y),
+            ),
+            &view,
+            &hits,
+            screen,
+        );
+        Ok(())
+    };
+    click(&mut app, &mut terminal, |action| {
+        matches!(action, Action::ListVisibility)
+    })?;
+    click(&mut app, &mut terminal, |action| {
+        matches!(action, Action::VisibilityChoice(1))
+    })?;
+    assert_eq!(app.view(screen).panes.len(), 3);
+    click(&mut app, &mut terminal, |action| {
+        matches!(action, Action::ApplyVisibility)
+    })?;
+    let view = app.view(screen);
+    assert_eq!(
+        view.panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+        [first, third]
+    );
+    key(&mut app, screen, KeyCode::Tab);
+    assert_eq!(app.focus, Some(third));
+    key(&mut app, screen, KeyCode::Char('V'));
+    key(&mut app, screen, KeyCode::Char('o'));
+    key(&mut app, screen, KeyCode::Esc);
+    assert_eq!(app.view(screen).panes.len(), 2);
+    key(&mut app, screen, KeyCode::Char('V'));
+    key(&mut app, screen, KeyCode::Char('o'));
+    key(&mut app, screen, KeyCode::Enter);
+    assert_eq!(app.view(screen).panes[0].id, third);
+    key(&mut app, screen, KeyCode::Char('V'));
+    key(&mut app, screen, KeyCode::Char(' '));
+    key(&mut app, screen, KeyCode::Enter);
+    assert!(app.view(screen).panes.is_empty());
+    assert_eq!(app.focus, None);
+    key(&mut app, screen, KeyCode::Char('z'));
+    assert_eq!(app.view(screen).panes[0].id, third);
+    key(&mut app, screen, KeyCode::Char('v'));
+    key(&mut app, screen, KeyCode::Char('v'));
+    assert_eq!(app.board().lists[1].id, second);
+    drop(app);
+
+    let (store, workspace) = Store::open(&path, None)?;
+    let mut app = App::new(workspace, Some(store));
+    assert_eq!(app.focus, Some(third));
+    assert_eq!(app.board().axis, Axis::Grid);
+    let other_board = app
+        .workspace
+        .boards
+        .iter()
+        .find(|board| board.id == other)
+        .unwrap();
+    assert_eq!(other_board.visible_lists().count(), 1);
+    key(&mut app, screen, KeyCode::Char('V'));
+    key(&mut app, screen, KeyCode::Char('a'));
+    key(&mut app, screen, KeyCode::Enter);
+    assert_eq!(app.view(screen).panes.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn help_aligns_shortcuts_and_pins_use_the_same_marker() -> io::Result<()> {
+    let screen = Rect::new(0, 0, 80, 26);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let mut app = App::new(demo(), None);
+    key(&mut app, screen, KeyCode::Char('p'));
+    key(&mut app, screen, KeyCode::Char('P'));
+    let view = app.view(screen);
+    let pane = view.panes[0];
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    let buf = terminal.backend().buffer();
+    let title_y = view.area.y + pane.area.y as u16 + 1;
+    let card = pane.card(0, view.stack(pane.id).items[0].height);
+    assert_eq!(
+        buf.cell((pane.area.x as u16 + 2, title_y))
+            .unwrap()
+            .symbol(),
+        "⚑"
+    );
+    let (x, y) = (card.x as u16 + 2, view.area.y + card.y as u16 + 1);
+    let prefix = (x..x + 3)
+        .map(|x| buf.cell((x, y)).unwrap().symbol())
+        .collect::<String>();
+    assert_eq!(prefix, "⚑ O");
+
+    key(&mut app, screen, KeyCode::Char('c'));
+    let view = app.view(screen);
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+    })?;
+    let buf = terminal.backend().buffer();
+    let x = pane.area.x as u16 + 1;
+    let bookmark = (x..x + 3)
+        .map(|x| buf.cell((x, title_y + 1)).unwrap().symbol())
+        .collect::<String>();
+    assert_eq!(bookmark, "⚑ B");
+
+    key(&mut app, screen, KeyCode::Char('V'));
+    let view = app.view(screen);
+    let mut hits = Vec::new();
+    terminal.draw(|frame| hits = ui::draw(frame, &mut app, &view))?;
+    let (row, _) = hits
+        .iter()
+        .find(|(_, action)| matches!(action, Action::VisibilityChoice(0)))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let choice = (row.x..row.x + 7)
+        .map(|x| buf.cell((x, row.y)).unwrap().symbol())
+        .collect::<String>();
+    assert_eq!(choice, "[✓] ⚑ B");
+    key(&mut app, screen, KeyCode::Esc);
+
+    for screen in [screen, Rect::new(0, 0, 34, 18)] {
+        let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+        key(&mut app, screen, KeyCode::Char('?'));
+        let view = app.view(screen);
+        terminal.draw(|frame| {
+            ui::draw(frame, &mut app, &view);
+        })?;
+        let buf = terminal.backend().buffer();
+        let header = (0..screen.height)
+            .map(|y| {
+                (0..screen.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .find(|row| row.contains("Keys") && row.contains("Action"));
+        assert!(header.is_some_and(|row| row.contains('│')));
+        key(&mut app, screen, KeyCode::Esc);
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_archive_transition_preserves_undo() {
+    let screen = Rect::new(0, 0, 100, 30);
+    let mut app = App::new(demo(), None);
+    app.workspace.settings.archive_done = true;
+    app.filter = Some(crate::model::Status::Todo);
+    let before = app.board().lists[0].cards.len();
+    key(&mut app, screen, KeyCode::Char('3'));
+    assert_eq!(app.board().lists[0].cards.len(), before);
+    assert_eq!(
+        app.board().lists[0].cards[0].status,
+        crate::model::Status::Done
+    );
+    let view = app.view(screen);
+    let first = app.board().lists[0].id;
+    assert_eq!(view.stack(first).items[0].index, Some(0));
+    assert!(!app.finish_archive(false));
+    assert!(app.finish_archive(true));
+    assert_eq!(app.board().lists[0].cards.len(), before - 1);
+    key(&mut app, screen, KeyCode::Char('z'));
+    assert_eq!(app.board().lists[0].cards.len(), before);
+}
+
+#[test]
+fn cards_keep_all_tags_visible_in_both_modes() {
+    use crate::{layout::CardLines, model::Card};
+    let mut card = Card {
+        title: "A card with a title long enough to wrap".into(),
+        notes: "Only shown when expanded".into(),
+        labels: vec![
+            "ops".into(),
+            "qa".into(),
+            "ui".into(),
+            "old fourth label".into(),
+        ],
+        ..Card::default()
+    };
+    for expanded in [false, true] {
+        card.expanded = expanded;
+        let wide = CardLines::new(&card, 90, false);
+        assert_eq!(wide.inline_tags.len(), 4);
+        assert_eq!(wide.title, [card.title.as_str()]);
+        assert!(wide.tags.is_empty());
+
+        let narrow = CardLines::new(&card, 30, false);
+        assert!(narrow.inline_tags.is_empty());
+        assert_eq!(narrow.title.len() > 1, expanded);
+        let labels: Vec<_> = narrow
+            .tags
+            .iter()
+            .flatten()
+            .map(|chip| &chip.name)
+            .collect();
+        assert_eq!(labels, card.labels.iter().collect::<Vec<_>>());
+        assert!(narrow.tags.len() > 1);
+        if expanded {
+            assert_eq!(narrow.body, ["Only shown when expanded"]);
+        } else {
+            assert!(narrow.body.is_empty());
+        }
+    }
+
+    card.labels.truncate(3);
+    card.notes.clear();
+    card.title = "Fits".into();
+    let exact_fit = CardLines::new(&card, 20, false);
+    assert_eq!(exact_fit.inline_tags.len(), 3);
+    assert!(exact_fit.tags.is_empty());
+    let just_under = CardLines::new(&card, 19, false);
+    assert!(just_under.inline_tags.is_empty());
+    assert_eq!(just_under.tags[0].len(), 3);
+    assert!(!just_under.expandable && !just_under.expanded);
+
+    card.pinned = true;
+    let pinned = CardLines::new(&card, 20, false);
+    assert_eq!(pinned.title, ["Fits"]);
+    assert!(pinned.inline_tags.is_empty());
+    assert_eq!(pinned.tags[0].len(), 3);
+}
+
+#[test]
+fn pinned_entries_keep_their_slots_during_reordering() {
+    let mut board = demo().boards.remove(0);
+    let original_cards: Vec<_> = board.lists[0].cards.iter().map(|card| card.id).collect();
+    board.lists[0].cards[0].pinned = true;
+    board.lists[0].cards[1].pinned = true;
+    assert!(!board.move_card(0, 0, 0, 3));
+    assert!(!board.move_card(0, 2, 0, 0));
+    assert!(board.move_card(0, 0, 0, 2));
+    let cards: Vec<_> = board.lists[0].cards.iter().map(|card| card.id).collect();
+    assert_eq!(
+        cards,
+        [original_cards[1], original_cards[0], original_cards[2]]
+    );
+
+    let original_lists: Vec<_> = board.lists.iter().map(|list| list.id).collect();
+    board.lists[1].pinned = true;
+    assert!(!board.move_list(1, 2));
+    assert!(board.move_list(0, 2));
+    let lists: Vec<_> = board.lists.iter().map(|list| list.id).collect();
+    assert_eq!(
+        lists,
+        [original_lists[2], original_lists[1], original_lists[0]]
+    );
+}
+
+#[test]
+fn pinning_moves_cards_to_the_top_and_keeps_selection() {
+    let screen = Rect::new(0, 0, 100, 30);
+    let mut app = App::new(demo(), None);
+    let ids: Vec<_> = app.board().lists[0]
+        .cards
+        .iter()
+        .map(|card| card.id)
+        .collect();
+    key(&mut app, screen, KeyCode::Down);
+    key(&mut app, screen, KeyCode::Char('p'));
+    assert_eq!(app.board().lists[0].cards[0].id, ids[1]);
+    key(&mut app, screen, KeyCode::Char('p'));
+    assert!(!app.board().lists[0].cards[0].pinned);
+    key(&mut app, screen, KeyCode::Down);
+    key(&mut app, screen, KeyCode::Char('p'));
+    key(&mut app, screen, KeyCode::Down);
+    key(&mut app, screen, KeyCode::Char('p'));
+    assert_eq!(
+        app.board().lists[0]
+            .cards
+            .iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        [ids[0], ids[1], ids[2]]
+    );
+    key(&mut app, screen, KeyCode::Char('K'));
+    assert_eq!(
+        app.board().lists[0]
+            .cards
+            .iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        [ids[1], ids[0], ids[2]]
+    );
+}
