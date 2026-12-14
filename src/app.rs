@@ -597,6 +597,7 @@ impl App {
             let widths = view.resize_layout(list, preview);
             view = View::new(screen, self.board(), Some(&widths));
         }
+        let focused = self.focused_list();
         for (pane, list) in view.panes.iter().zip(self.board().visible_lists()) {
             if pane.collapsed {
                 view.stacks.insert(pane.id, CardStack::default());
@@ -605,13 +606,18 @@ impl App {
             let width = (pane.body().w - 4) as usize;
             let draft = self.draft.as_ref().filter(|draft| draft.list == list.id);
             let adding = draft.is_some_and(|draft| draft.card.is_none());
-            let visible = list
-                .cards
-                .iter()
-                .enumerate()
-                .filter(|(_, card)| self.card_visible(card));
+            let visible = self.visible(list.id);
+            let selected = if focused == Some(list.id) && !adding {
+                let row = self.lists.get(&list.id).map_or(0, |state| state.row);
+                visible
+                    .get(row.min(visible.len().saturating_sub(1)))
+                    .copied()
+            } else {
+                None
+            };
             let mut stack = CardStack::default();
-            for (index, card) in visible {
+            for index in visible {
+                let card = &list.cards[index];
                 let editing = draft.is_some_and(|draft| draft.card == Some(card.id));
                 let mut preview;
                 let card = if let Some(draft) = draft.filter(|_| editing) {
@@ -621,14 +627,17 @@ impl App {
                 } else {
                     card
                 };
-                stack.push(Some(index), CardLines::new(card, width, editing));
+                stack.push(
+                    Some(index),
+                    CardLines::new(card, width, selected == Some(index), editing),
+                );
             }
             if let Some(draft) = draft.filter(|_| adding) {
                 let preview = Card {
                     labels: draft.tags.labels.clone(),
                     ..Card::default()
                 };
-                stack.push(None, CardLines::new(&preview, width, true));
+                stack.push(None, CardLines::new(&preview, width, false, true));
             }
             view.stacks.insert(pane.id, stack);
         }
@@ -676,7 +685,9 @@ impl App {
             let draft = self.draft.as_ref().filter(|draft| draft.list == pane.id);
             let count = stack.items.len();
             let state = self.lists.entry(pane.id).or_default();
-            state.row = state.row.min(count.saturating_sub(1));
+            let row = state.row.min(count.saturating_sub(1));
+            state.reveal |= self.focus == Some(pane.id) && state.row != row;
+            state.row = row;
             state.top = state.top.min(stack.max_scroll(*pane));
             if draft.is_some_and(|draft| draft.card.is_none()) {
                 state.row = count.saturating_sub(1);
@@ -695,6 +706,9 @@ impl App {
     }
 
     fn focus(&mut self, id: Id) {
+        if self.focus != Some(id) {
+            self.lists.entry(id).or_default().reveal = true;
+        }
         self.focus = Some(id);
         self.reveal = true;
     }
@@ -998,33 +1012,6 @@ impl App {
                 self.board().lists[list].cards[card].clone(),
                 0,
             ));
-        }
-    }
-
-    fn toggle_card_expansion(&mut self, view: &View, list: Id, card: Id) {
-        let mut board = self.board().clone();
-        let Some((row, index)) = board.card(list, card) else {
-            return;
-        };
-        let Some(item) = view
-            .stacks
-            .get(&list)
-            .and_then(|stack| stack.items.iter().find(|item| item.index == Some(index)))
-        else {
-            return;
-        };
-        if !item.lines.expandable {
-            return;
-        }
-        let entry = &mut board.lists[row].cards[index];
-        entry.expanded = !item.lines.expanded;
-        let message = if entry.expanded {
-            "Card expanded"
-        } else {
-            "Card collapsed"
-        };
-        if self.commit(board, message) {
-            self.select(list, card);
         }
     }
 
@@ -1423,15 +1410,16 @@ impl App {
             return;
         }
         let stack = view.stack(pane.id);
+        self.focus(pane.id);
         let state = self.lists.entry(pane.id).or_default();
         state.row = if end {
             stack.items.len().saturating_sub(1)
         } else {
             0
         };
-        state.top = if end { stack.max_scroll(pane) } else { 0 };
+        // Fit clamps this to the end after the new selection changes the stack height.
+        state.top = if end { i32::MAX } else { 0 };
         state.reveal = false;
-        self.focus(pane.id);
     }
 
     fn scroll(&mut self, view: &View, pane: Pane, delta: i32) -> bool {
@@ -1446,10 +1434,11 @@ impl App {
         }
         state.top = top;
         let range = stack.visible_rows(top, pane.body().h);
-        state.row = state
+        let row = state
             .row
             .clamp(range.start, range.end.saturating_sub(1).max(range.start));
-        state.reveal = false;
+        state.reveal = self.focus == Some(pane.id) && state.row != row;
+        state.row = row;
         true
     }
 
@@ -2147,12 +2136,6 @@ impl App {
                 }
             }
             KeyCode::Enter => self.open_card(),
-            KeyCode::Char(' ') if key.kind == KeyEventKind::Press => {
-                if let Some((list, card)) = self.selected() {
-                    let list = &self.board().lists[list];
-                    self.toggle_card_expansion(view, list.id, list.cards[card].id);
-                }
-            }
             KeyCode::Char('p') if key.kind == KeyEventKind::Press => self.toggle_card_pin(),
             KeyCode::Char('x') | KeyCode::Delete if key.kind == KeyEventKind::Press => {
                 if let Some((list, card)) = self.selected() {
@@ -2516,7 +2499,10 @@ impl App {
                     self.last_click = None;
                     return;
                 };
-                self.focus = Some(pane.id);
+                if self.focus != Some(pane.id) {
+                    self.focus = Some(pane.id);
+                    self.lists.entry(pane.id).or_default().reveal = true;
+                }
                 self.message = None;
                 if pane.collapse_button().contains(x, y) {
                     self.last_click = None;
@@ -2530,13 +2516,12 @@ impl App {
                 let stack = view.stack(pane.id);
                 let body = pane.body();
                 if x == body.x - 1 && (body.y..=body.bottom()).contains(&y) {
-                    let line = self.lists[&pane.id].top + y - body.y;
-                    if let Some(index) = stack.row_at(line).and_then(|row| stack.items[row].index) {
-                        let list = &self.board().lists[self.board().list(pane.id).unwrap()];
-                        let card = list.cards[index].id;
-                        self.last_click = None;
-                        self.toggle_card_expansion(view, pane.id, card);
+                    let state = self.lists.entry(pane.id).or_default();
+                    if let Some(row) = stack.row_at(state.top + y - body.y) {
+                        state.reveal |= state.row != row;
+                        state.row = row;
                     }
+                    self.last_click = None;
                     return;
                 }
                 if pane.add().contains(x, y) {
@@ -2585,7 +2570,9 @@ impl App {
                     let hit =
                         row.and_then(|row| Some((row, list.cards[stack.items[row].index?].id)));
                     hit.map(|(row, card)| {
-                        self.lists.entry(pane.id).or_default().row = row;
+                        let state = self.lists.entry(pane.id).or_default();
+                        state.reveal |= state.row != row;
+                        state.row = row;
                         Drag::Card(pane.id, card)
                     })
                 } else {

@@ -162,7 +162,7 @@ pub struct CardLines {
 }
 
 impl CardLines {
-    pub fn new(card: &Card, width: usize, editing: bool) -> Self {
+    pub fn new(card: &Card, width: usize, selected: bool, editing: bool) -> Self {
         let label = single(&card.title);
         let all_tags: Vec<_> = tag_chips(&card.labels).collect();
         let title_indent = if card.pinned { 2 } else { 0 };
@@ -172,7 +172,7 @@ impl CardLines {
             || !card.notes.trim().is_empty()
             || !card.priority.is_empty()
             || !card.due.is_empty();
-        let expanded = card.expanded && expandable;
+        let expanded = selected && expandable;
         let inline_width = tag_width(&all_tags) + usize::from(!all_tags.is_empty());
         let (tags, inline_tags) = if editing || label_width + inline_width > title_width {
             (tag_rows(&card.labels, width), Vec::new())

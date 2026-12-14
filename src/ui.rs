@@ -2116,7 +2116,6 @@ const HELP: &[(&str, &[Shortcut])] = &[
             ("Enter", "Open card details"),
             ("u / e", "Edit card details"),
             ("r / double-click", "Rename card inline"),
-            ("Space", "Expand or collapse a card"),
             ("Ctrl+T", "Pick tags while adding or editing"),
             ("Ctrl+K / Ctrl+S", "Color tags / apply tag changes"),
             ("p", "Pin or unpin a card ⚑"),

@@ -254,12 +254,9 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
     let mut app = App::new(Workspace::new(board), None);
     let screen = Rect::new(0, 0, 55, 24);
     let initial = app.view(screen);
-    assert_eq!(
-        initial.stack(initial.panes[0].id).items[1].lines.tags.len(),
-        1
-    );
-    key(&mut app, screen, KeyCode::Char(' '));
-    assert!(!app.board().lists[0].cards[0].expanded);
+    let initially_collapsed = &initial.stack(initial.panes[0].id).items[1];
+    assert_eq!(initially_collapsed.lines.tags.len(), 1);
+    assert!(initially_collapsed.lines.body.is_empty());
     key(&mut app, screen, KeyCode::Down);
     let view = app.view(screen);
     let pane = view.panes[0];
@@ -317,9 +314,12 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
             .symbol(),
         "┘"
     );
-    key(&mut app, screen, KeyCode::Char(' '));
     key(&mut app, screen, KeyCode::Up);
     let collapsed = app.view(screen);
+    assert_eq!(
+        collapsed.stack(pane.id).items[1].height,
+        initially_collapsed.height
+    );
     terminal.draw(|frame| {
         ui::draw(frame, &mut app, &collapsed);
     })?;
@@ -330,13 +330,10 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
         .map(|column| buf.cell((column, tag_y)).unwrap().symbol())
         .collect::<String>();
     assert_eq!(chip, " release planning notes ");
-    key(&mut app, screen, KeyCode::Down);
-    key(&mut app, screen, KeyCode::Char(' '));
-    key(&mut app, screen, KeyCode::Up);
     app.workspace.boards[0].lists[0].cards[1].notes =
         format!("{}Last line", "A scrollable line\n".repeat(24));
+    key(&mut app, screen, KeyCode::Down);
     let view = app.view(screen);
-    app.fit(&view);
     let pane = view.panes[0];
     let bottom = pane.scroll_button(true);
     app.mouse(
@@ -348,7 +345,7 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
         &Vec::new(),
         screen,
     );
-    app.fit(&view);
+    app.fit(&app.view(screen));
     assert_eq!(
         app.lists[&pane.id].top,
         view.stack(pane.id).max_scroll(pane)
@@ -357,7 +354,61 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
         ui::draw(frame, &mut app, &view);
     })?;
     assert!(format!("{}", terminal.backend()).contains("Last line"));
+    key(&mut app, screen, KeyCode::Home);
+    key(&mut app, screen, KeyCode::End);
+    assert_eq!(
+        app.lists[&pane.id].top,
+        view.stack(pane.id).max_scroll(pane)
+    );
     Ok(())
+}
+
+#[test]
+fn overflowing_card_expands_on_click_and_collapses_when_list_focus_moves() {
+    let screen = Rect::new(0, 0, 100, 24);
+    let mut workspace = demo();
+    let title = "A long card title that needs more than one line";
+    workspace.boards[0].lists[0].cards[1].title = title.into();
+    workspace.boards[0].lists[1].cards[0].title = title.into();
+    let mut app = App::new(workspace, None);
+    let original = app.board().clone();
+    let view = app.view(screen);
+    app.fit(&view);
+    let pane = view.panes[0];
+    let other = view.panes[1];
+    let compact = &view.stack(pane.id).items[1];
+    assert!(compact.lines.title[0].ends_with('…'));
+    let card = pane.card(compact.start, compact.height);
+    let position = (card.x as u16 + 2, view.area.y + card.y as u16 + 1);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.mouse(
+            mouse(kind, position),
+            &app.view(screen),
+            &Vec::new(),
+            screen,
+        );
+        app.fit(&app.view(screen));
+    }
+
+    let selected = app.view(screen);
+    let expanded = &selected.stack(pane.id).items[1];
+    assert_eq!(expanded.lines.title.join(" "), title);
+    assert!(expanded.height > compact.height);
+    assert_eq!(selected.panes[0].area.w, pane.area.w);
+    assert_eq!(selected.panes[1].area.w, other.area.w);
+    assert!(!selected.stack(other.id).items[0].lines.expanded);
+
+    key(&mut app, screen, KeyCode::Tab);
+    let after_tab = app.view(screen);
+    assert_eq!(after_tab.stack(pane.id).items[1].height, compact.height);
+    assert_eq!(
+        after_tab.stack(other.id).items[0].lines.title.join(" "),
+        title
+    );
+    assert_eq!(app.board(), &original);
 }
 
 #[test]
@@ -815,16 +866,15 @@ fn cards_keep_all_tags_visible_in_both_modes() {
         ],
         ..Card::default()
     };
-    for expanded in [false, true] {
-        card.expanded = expanded;
-        let wide = CardLines::new(&card, 90, false);
+    for selected in [false, true] {
+        let wide = CardLines::new(&card, 90, selected, false);
         assert_eq!(wide.inline_tags.len(), 4);
         assert_eq!(wide.title, [card.title.as_str()]);
         assert!(wide.tags.is_empty());
 
-        let narrow = CardLines::new(&card, 30, false);
+        let narrow = CardLines::new(&card, 30, selected, false);
         assert!(narrow.inline_tags.is_empty());
-        assert_eq!(narrow.title.len() > 1, expanded);
+        assert_eq!(narrow.title.len() > 1, selected);
         let labels: Vec<_> = narrow
             .tags
             .iter()
@@ -833,7 +883,7 @@ fn cards_keep_all_tags_visible_in_both_modes() {
             .collect();
         assert_eq!(labels, card.labels.iter().collect::<Vec<_>>());
         assert!(narrow.tags.len() > 1);
-        if expanded {
+        if selected {
             assert_eq!(narrow.body, ["Only shown when expanded"]);
         } else {
             assert!(narrow.body.is_empty());
@@ -843,16 +893,16 @@ fn cards_keep_all_tags_visible_in_both_modes() {
     card.labels.truncate(3);
     card.notes.clear();
     card.title = "Fits".into();
-    let exact_fit = CardLines::new(&card, 20, false);
+    let exact_fit = CardLines::new(&card, 20, true, false);
     assert_eq!(exact_fit.inline_tags.len(), 3);
     assert!(exact_fit.tags.is_empty());
-    let just_under = CardLines::new(&card, 19, false);
+    let just_under = CardLines::new(&card, 19, true, false);
     assert!(just_under.inline_tags.is_empty());
     assert_eq!(just_under.tags[0].len(), 3);
     assert!(!just_under.expandable && !just_under.expanded);
 
     card.pinned = true;
-    let pinned = CardLines::new(&card, 20, false);
+    let pinned = CardLines::new(&card, 20, true, false);
     assert_eq!(pinned.title, ["Fits"]);
     assert!(pinned.inline_tags.is_empty());
     assert_eq!(pinned.tags[0].len(), 3);

@@ -15,9 +15,9 @@ Terban autosaves to `~/.terban/boards.json` and reopens the last board you used.
 
 ## Debian package
 
-Download the latest Debian package from [GitHub Releases](https://github.com/Akshat-Sabharwal/terban/releases/latest), then install it with `sudo apt install ./terban_0.1.0_amd64.deb`. The provided amd64 package requires glibc 2.39 or newer.
+Download the latest Debian package from [GitHub Releases](https://github.com/Akshat-Sabharwal/terban/releases/latest), then install it with `sudo apt install ./terban_0.1.1_amd64.deb`. The provided amd64 package requires glibc 2.39 or newer.
 
-On Debian or Ubuntu, install Rust, Python 3, `dpkg-dev` and `binutils`, then run `./packaging/build-deb.sh`. The package is written to `target/dist/` for the build machine's architecture. Install it with `sudo apt install ./target/dist/terban_0.1.0_amd64.deb`, using the actual package filename, and launch it with `terban`.
+On Debian or Ubuntu, install Rust, Python 3, `dpkg-dev` and `binutils`, then run `./packaging/build-deb.sh`. The package is written to `target/dist/` for the build machine's architecture. Install it with `sudo apt install ./target/dist/terban_0.1.1_amd64.deb`, using the actual package filename, and launch it with `terban`.
 
 The package can be published in an APT repository for installation via `apt install terban`. Repository hosting, package signing and the user's APT source configuration are handled by the repository publisher.
 
@@ -32,7 +32,7 @@ The package can be published in an APT repository for installation via `apt inst
 | Add a card | **[+]** on the list or **Create** in the footer | `n`, type the title, then `Enter` to save or `Esc` to cancel |
 | Rename a card inline | Double-click a card | `r`, then `Enter` to save or `Esc` to cancel |
 | Choose or color tags | **Tags** when creating or editing | `Ctrl+T` to pick, `Ctrl+K` to color, `Ctrl+S` to apply |
-| Expand or collapse a card | Click the card’s disclosure arrow | `Space` |
+| Select and expand a card | Click the card | `↑` / `↓` or `k` / `j` |
 | Pin or unpin an item (⚑) | **⋯ → Pin list** or **⋯ → Unpin list** | `p` for the selected card, `P` for the selected list |
 | Update or delete a card | **Update** or **Delete** in the footer | `u` or `e` to update, `x` or `Delete` to delete |
 | Set card status | Hover over **Status legend** in the menu | `i` opens the legend. `1` To do, `2` In progress, `3` Done, `4` Halted, `5` Cancelled |
@@ -53,7 +53,7 @@ Automatic widths can fit the screen or the content (up to 80 columns). Fit scree
 
 Use the checkboxes in **Lists** to choose which lists appear. **Only** shows the highlighted list, and **All** brings back every list. Apply saves the selection for that board. Use **⋯ → Hide list** to hide one list directly. Hidden lists keep their cards and board order. Use Tab to cycle through visible lists. **Delete list** removes the list and its cards immediately. Press `z` to undo it during the session.
 
-New cards scroll into view while you type. Cards can expand when their title needs more than one line or when they have notes, priority, or a due date. All tags are visible on collapsed and expanded cards. Tags sit together beside the title when there is room for both, or wrap below it with a half-cell of visual spacing. The picker supports up to three tags per card. Tag names and colors are shared across the workspace and save with the card. Pinned cards stay above unpinned cards and can be reordered within their group. Pinned lists preserve their slots. Use Update to edit notes, tags, a due date, and priority. Search with `/` or filter by status with `f`. Press `a` to archive a card, `A` to open the archive, and `z` / `Z` to undo or redo your board edits during the session. Press `z` in the Boards menu to restore a board deleted during the current session.
+New cards scroll into view while you type. The selected card grows vertically within its list to show the full title, notes, priority, and due date. It collapses when selection moves away. All tags are visible on collapsed and expanded cards. Tags sit together beside the title when there is room for both, or wrap below it with a half-cell of visual spacing. The picker supports up to three tags per card. Tag names and colors are shared across the workspace and save with the card. Pinned cards stay above unpinned cards and can be reordered within their group. Pinned lists preserve their slots. Use Update to edit notes, tags, a due date, and priority. Search with `/` or filter by status with `f`. Press `a` to archive a card, `A` to open the archive, and `z` / `Z` to undo or redo your board edits during the session. Press `z` in the Boards menu to restore a board deleted during the current session.
 
 Card borders show the status color, while card interiors match the list background. Tags appear as colored chips. In **Settings**, choose Obsidian, Sepia, Graphite, or Monokai, then customize the list background, contrast, or status colors. Selecting a preset loads its status palette. Press `r` on the list color to restore the preset background. The preview updates as you adjust RGB or enter a valid hex color. Ctrl+S saves settings with the workspace. Collapsed lists reopen as bookmarks.
 

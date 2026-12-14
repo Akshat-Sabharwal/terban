@@ -95,6 +95,7 @@ pub struct Card {
     pub due: String,
     pub priority: String,
     pub status: Status,
+    // Retained for compatibility with saved workspaces.
     pub expanded: bool,
     pub pinned: bool,
 }
