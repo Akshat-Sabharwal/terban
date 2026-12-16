@@ -13,14 +13,6 @@ cargo run -- --file /path/to/boards.json
 
 Terban autosaves to `~/.terban/boards.json` and reopens the last board you used. Each new board starts with zero lists. On first launch Terban copies existing board data from `$XDG_DATA_HOME/kanban/board.json` or `~/.local/share/kanban/board.json` into the new workspace.
 
-## Debian package
-
-Download the latest Debian package from [GitHub Releases](https://github.com/Akshat-Sabharwal/terban/releases/latest), then install it with `sudo apt install ./terban_0.1.1_amd64.deb`. The provided amd64 package requires glibc 2.39 or newer.
-
-On Debian or Ubuntu, install Rust, Python 3, `dpkg-dev` and `binutils`, then run `./packaging/build-deb.sh`. The package is written to `target/dist/` for the build machine's architecture. Install it with `sudo apt install ./target/dist/terban_0.1.1_amd64.deb`, using the actual package filename, and launch it with `terban`.
-
-The package can be published in an APT repository for installation via `apt install terban`. Repository hosting, package signing and the user's APT source configuration are handled by the repository publisher.
-
 ## Board controls
 
 | Action | Mouse | Keyboard |
@@ -48,16 +40,6 @@ The package can be published in an APT repository for installation via `apt inst
 | Export all boards | **Menu → Export Markdown** or **Menu → Export JSON** | `Y` / `W` |
 | Settings and archive | **Menu → Settings** or **Menu → Archive** | `,` opens settings, `A` opens the archive |
 | Browse shortcuts | **Help** in the footer | `?` or `F1` |
-
-Automatic widths can fit the screen or the content (up to 80 columns). Fit screen clears manual widths and divides the available space evenly among list columns. Fit content keeps manual widths until reset with `0`. The bottom scrollbar appears when the lists overflow. Horizontal layout stacks grouped lists in a column. Vertical layout places grouped lists side by side in a row. Grid arranges visible lists in aligned columns based on terminal width. Resizing a grid list resizes its column. Pan through tall grids with Ctrl+Up and Ctrl+Down or Alt+wheel.
-
-Use the checkboxes in **Lists** to choose which lists appear. **Only** shows the highlighted list, and **All** brings back every list. Apply saves the selection for that board. Use **⋯ → Hide list** to hide one list directly. Hidden lists keep their cards and board order. Use Tab to cycle through visible lists. **Delete list** removes the list and its cards immediately. Press `z` to undo it during the session.
-
-New cards scroll into view while you type. The selected card grows vertically within its list to show the full title, notes, priority, and due date. It collapses when selection moves away. All tags are visible on collapsed and expanded cards. Tags sit together beside the title when there is room for both, or wrap below it with a half-cell of visual spacing. The picker supports up to three tags per card. Tag names and colors are shared across the workspace and save with the card. Pinned cards stay above unpinned cards and can be reordered within their group. Pinned lists preserve their slots. Use Update to edit notes, tags, a due date, and priority. Search with `/` or filter by status with `f`. Press `a` to archive a card, `A` to open the archive, and `z` / `Z` to undo or redo your board edits during the session. Press `z` in the Boards menu to restore a board deleted during the current session.
-
-Card borders show the status color, while card interiors match the list background. Tags appear as colored chips. In **Settings**, choose Obsidian, Sepia, Graphite, or Monokai, then customize the list background, contrast, or status colors. Selecting a preset loads its status palette. Press `r` on the list color to restore the preset background. The preview updates as you adjust RGB or enter a valid hex color. Ctrl+S saves settings with the workspace. Collapsed lists reopen as bookmarks.
-
-Automatic archiving is off by default. Enable it separately for completed and cancelled cards. Saving a newly enabled rule moves matching cards from all boards into their respective archives. When a card is marked done or cancelled, its new status remains visible briefly before it disappears; the archive is saved immediately. Further input completes the transition early. Restore a card from **Archive** with Enter. If its status still has automatic archiving enabled, it returns as To do.
 
 ### Exporting
 
