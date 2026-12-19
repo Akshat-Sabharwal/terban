@@ -1,46 +1,49 @@
 # Terban
 
-A Rust terminal Kanban board with multiple boards, adjustable list widths, and mouse and keyboard controls.
+Terminal Kanban boards with keyboard and mouse controls.
 
-## Run
+## Usage
 
-Use a recent stable Rust toolchain on Linux or macOS. A true-color terminal and at least 34 columns by 18 rows give you the intended layout and status colors.
+Download the [latest Debian package](https://github.com/Akshat-Sabharwal/terban/releases/latest) and install it on amd64 Linux with glibc 2.39 or newer.
 
 ```sh
-cargo run
-cargo run -- --file /path/to/boards.json
+sudo apt install ./terban_0.2.0_amd64.deb
+terban
+terban --file /path/to/boards.json
 ```
 
-Terban autosaves to `~/.terban/boards.json` and reopens the last board you used. Each new board starts with zero lists. On first launch Terban copies existing board data from `$XDG_DATA_HOME/kanban/board.json` or `~/.local/share/kanban/board.json` into the new workspace.
+Build from source with a recent stable Rust toolchain on Linux or macOS.
 
-## Board controls
+```sh
+cargo run --release
+```
 
-| Action | Mouse | Keyboard |
-| --- | --- | --- |
-| Create or switch boards | **Menu → Boards** | `B`, then `n` to create or `Enter` to open |
-| Add a list | **Menu → New list** | `N` |
-| Open list actions | Click **⋯** or right-click the list header or bookmark | `M`, then select an action with the arrow keys and `Enter` |
-| Rename or delete a list | **⋯ → Rename list** or **⋯ → Delete list** | `E` or `X` |
-| Add a card | **[+]** on the list or **Create** in the footer | `n`, type the title, then `Enter` to save or `Esc` to cancel |
-| Rename a card inline | Double-click a card | `r`, then `Enter` to save or `Esc` to cancel |
-| Choose or color tags | **Tags** when creating or editing | `Ctrl+T` to pick, `Ctrl+K` to color, `Ctrl+S` to apply |
-| Select and expand a card | Click the card | `↑` / `↓` or `k` / `j` |
-| Pin or unpin an item (⚑) | **⋯ → Pin list** or **⋯ → Unpin list** | `p` for the selected card, `P` for the selected list |
-| Update or delete a card | **Update** or **Delete** in the footer | `u` or `e` to update, `x` or `Delete` to delete |
-| Set card status | Hover over **Status legend** in the menu | `i` opens the legend. `1` To do, `2` In progress, `3` Done, `4` Halted, `5` Cancelled |
-| Move cards or lists | Drag a card or a list header | `H` / `L` move between lists, `J` / `K` reorder cards, `{` / `}` reorder lists |
-| Resize the selected list | Drag anywhere along its right edge | `+` / `-` to resize, `0` for automatic width |
-| Set automatic list sizing | **Menu → Fit screen** or **Menu → Fit content** | `F` / `C` |
-| Collapse or expand a list | Click **‹** or its bookmark | `c` |
-| Cycle horizontal, vertical, and grid layouts | **Menu → Layout** | `v` |
-| Show or hide lists | **Lists** in the top bar | `V`, then `Space` to toggle, `o` for only this list, `a` for all lists, or `Enter` to apply |
-| Group with the preceding list | | `s` in horizontal or vertical layout |
-| First or last card | **▲** or **▼** on the list scrollbar | `Home` / `g` or `End` / `G` |
-| Scroll the board sideways | Drag the bottom scrollbar or use Shift+wheel | Ctrl+Left / Ctrl+Right |
-| Export all boards | **Menu → Export Markdown** or **Menu → Export JSON** | `Y` / `W` |
-| Settings and archive | **Menu → Settings** or **Menu → Archive** | `,` opens settings, `A` opens the archive |
-| Browse shortcuts | **Help** in the footer | `?` or `F1` |
+Terban saves automatically to `~/.terban/boards.json`. Use a true-color terminal of at least 34 × 18 cells. Existing Kanban data is imported on first launch.
 
-### Exporting
+## Controls
 
-**Export Markdown** creates a single Obsidian note with all boards, lists, cards, and archives. Enter a path in your vault to save it there. **Export JSON** includes the workspace settings as well, and the exported file can be opened with `terban --file`. Each export requires a new file path.
+| Action | Keyboard or mouse |
+| --- | --- |
+| Boards | `B`, then `n` create, `Enter` open, `r` rename, `x` delete, `z` restore |
+| Lists | `N` add, `E` rename, `X` delete, `M` actions, `c` collapse |
+| Cards | `n` add, `r` rename, `u` edit, `x` delete, `Enter` details |
+| Select | Arrow keys, `h j k l`, `Tab`, or click |
+| Move | Drag cards or list headers, `H` / `L` move cards, `J` / `K` reorder |
+| Resize | Drag shared rails, `+` / `-` adjust width, `0` reset width |
+| Layout | `v` cycle, `s` group, `V` choose visible lists, `F` / `C` fit screen / content |
+| Status | `1` to do, `2` in progress, `3` done, `4` halted, `5` cancelled |
+| Tags | `Ctrl+T` choose, `Ctrl+K` color, `Ctrl+S` apply |
+| Pin and archive | `p` card, `P` list, `a` archive card, `A` open archive |
+| Search and history | `/` search, `f` filter, `z` / `Z` undo / redo |
+| Pan | `Ctrl+arrows`, Shift+wheel horizontally, Alt+wheel vertically |
+| Export | `Y` Markdown, `W` JSON |
+| Other | `,` settings, `?` / `F1` help, `q` quit |
+
+## Features
+
+- Multiple boards, lists, cards, and archives.
+- Tiled horizontal, vertical, and grid layouts with draggable shared dividers.
+- Selected cards expand vertically to show their contents.
+- Status colors, tags, priorities, due dates, pins, and themes.
+- Search, filtering, undo, redo, and optional automatic archiving.
+- Markdown and JSON export.

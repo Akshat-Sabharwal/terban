@@ -5,7 +5,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub const MIN_TERMINAL: (u16, u16) = (34, 18);
-const MIN_LIST_HEIGHT: i32 = 9;
+pub const CARD_BORDER: i32 = 1;
+pub const CARD_INSET_X: i32 = CARD_BORDER + 1;
+pub const MIN_LIST_HEIGHT: i32 = 9;
 const AUTO_MIN_WIDTH: i32 = 26;
 pub const TAG_PADDING: &str = " ";
 const BOOKMARK_WIDTH: i32 = 5;
@@ -49,6 +51,7 @@ pub struct Pane {
     pub id: Id,
     pub area: Area,
     pub collapsed: bool,
+    height_divider: bool,
 }
 
 impl Pane {
@@ -58,7 +61,7 @@ impl Pane {
                 self.area.x + 1,
                 self.area.y + 1,
                 self.area.w - 2,
-                self.area.h - 2,
+                self.area.h - 2 - i32::from(self.height_divider),
             )
         } else {
             Area::new(self.area.right() - 2, self.area.y + 1, 1, 1)
@@ -70,7 +73,7 @@ impl Pane {
             self.area.x + 2,
             self.area.y + 3,
             self.area.w - 8,
-            self.area.h - 4,
+            self.area.h - 4 - i32::from(self.height_divider),
         )
     }
 
@@ -93,6 +96,10 @@ impl Pane {
 
     pub fn resize(self) -> Area {
         Area::new(self.area.right() - 1, self.area.y, 2, self.area.h)
+    }
+
+    pub fn resize_height(self) -> Area {
+        Area::new(self.area.x + 1, self.area.bottom() - 1, self.area.w - 3, 2)
     }
 
     pub fn scrollbar(self) -> Area {
@@ -129,10 +136,32 @@ fn tag_chips(labels: &[String]) -> impl Iterator<Item = TagChip> + '_ {
 }
 
 pub fn tag_rows(labels: &[String], width: usize) -> Vec<Vec<TagChip>> {
+    pack_tags(tag_chips(labels), width, false)
+}
+
+fn pack_tags(
+    chips: impl IntoIterator<Item = TagChip>,
+    width: usize,
+    expanded: bool,
+) -> Vec<Vec<TagChip>> {
     let mut rows: Vec<Vec<TagChip>> = Vec::new();
     let mut used = 0;
-    for mut chip in tag_chips(labels) {
-        chip.text = shorten(&chip.text, width.saturating_sub(TAG_PADDING.len() * 2));
+    let text_width = width.saturating_sub(TAG_PADDING.len() * 2);
+    if text_width == 0 {
+        return rows;
+    }
+    for mut chip in chips {
+        if expanded && chip.text.width() > text_width {
+            for text in wrap_lines(&chip.text, text_width) {
+                rows.push(vec![TagChip {
+                    name: chip.name.clone(),
+                    text,
+                }]);
+            }
+            used = width;
+            continue;
+        }
+        chip.text = shorten(&chip.text, text_width);
         if chip.text.is_empty() {
             continue;
         }
@@ -169,13 +198,14 @@ impl CardLines {
         let title_width = width.saturating_sub(title_indent);
         let label_width = label.width();
         let expandable = label_width > title_width
+            || all_tags.iter().any(|tag| tag.width() > width)
             || !card.notes.trim().is_empty()
             || !card.priority.is_empty()
             || !card.due.is_empty();
         let expanded = selected && expandable;
         let inline_width = tag_width(&all_tags) + usize::from(!all_tags.is_empty());
         let (tags, inline_tags) = if editing || label_width + inline_width > title_width {
-            (tag_rows(&card.labels, width), Vec::new())
+            (pack_tags(all_tags, width, expanded), Vec::new())
         } else {
             (Vec::new(), all_tags)
         };
@@ -249,7 +279,7 @@ pub struct CardStack {
 
 impl CardStack {
     pub fn push(&mut self, index: Option<usize>, lines: CardLines) {
-        let height = 2 + (lines.body_start() + lines.body.len()) as i32;
+        let height = 2 * CARD_BORDER + (lines.body_start() + lines.body.len()) as i32;
         let start = self.height;
         self.items.push(CardItem {
             index,
@@ -298,7 +328,36 @@ pub struct View {
     pub width: i32,
     pub height: i32,
     pub stacks: HashMap<Id, CardStack>,
-    grid: bool,
+    axis: Axis,
+    sizing: Sizing,
+    has_height_layout: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeDimension {
+    Width,
+    Height,
+}
+
+impl ResizeDimension {
+    fn area(self, area: Area) -> Area {
+        match self {
+            Self::Width => area,
+            Self::Height => Area::new(area.y, area.x, area.h, area.w),
+        }
+    }
+
+    fn minimum(self, pane: &Pane) -> i32 {
+        match self {
+            Self::Height => MIN_LIST_HEIGHT,
+            Self::Width if pane.collapsed => BOOKMARK_WIDTH,
+            Self::Width => i32::from(MIN_WIDTH),
+        }
+    }
+
+    fn resizable(self, pane: &Pane) -> bool {
+        self == Self::Height || !pane.collapsed
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -322,18 +381,29 @@ impl HorizontalScroll {
 
 impl View {
     pub fn new(screen: Rect, board: &Board, preview: Option<&ResizeLayout>) -> Self {
-        let view = Self::build(screen, board, preview, false);
+        let mut view = Self::build(screen, board, preview, false);
         if view.width > i32::from(screen.width) {
-            Self::build(screen, board, preview, true)
-        } else {
-            view
+            view = Self::build(screen, board, preview, true);
         }
+        let dividers: Vec<_> = view
+            .panes
+            .iter()
+            .map(|pane| view.divider(*pane, true, ResizeDimension::Height).is_some())
+            .collect();
+        for (pane, divider) in view.panes.iter_mut().zip(dividers) {
+            pane.height_divider = divider;
+        }
+        view
     }
 
     fn build(screen: Rect, board: &Board, preview: Option<&ResizeLayout>, scrollbar: bool) -> Self {
-        let snapshot = preview
-            .or(board.resize_layout.as_ref())
-            .filter(|snapshot| snapshot.viewport == screen.width);
+        let layout = preview.or(board.resize_layout.as_ref());
+        let snapshot = layout.filter(|snapshot| snapshot.viewport == screen.width);
+        let preferred_height = |list: &List| {
+            layout
+                .and_then(|layout| layout.heights.get(&list.id).copied())
+                .map(i32::from)
+        };
         let fixed = |list: &List| {
             if list.collapsed {
                 return Some(BOOKMARK_WIDTH);
@@ -376,7 +446,7 @@ impl View {
                     .max()
                     .unwrap_or(0);
                 Some(
-                    (content + 12)
+                    (content + 8 + 2 * CARD_INSET_X as usize)
                         .max(list.title.width() + 14)
                         .clamp(MIN_WIDTH as usize, 80) as i32,
                 )
@@ -397,11 +467,16 @@ impl View {
             width: 0,
             height: 0,
             stacks: HashMap::new(),
-            grid: board.axis == Axis::Grid,
+            axis: board.axis,
+            sizing: board.sizing,
+            has_height_layout: layout.is_some_and(|layout| !layout.heights.is_empty()),
         };
         let available = i32::from(area.height).max(MIN_LIST_HEIGHT);
-        if view.grid {
-            view.place_grid(board, fixed, available);
+        if board.axis == Axis::Grid {
+            view.place_grid(board, fixed, preferred_height, available);
+            if board.sizing == Sizing::Screen {
+                view.fill_rows();
+            }
             return view;
         }
         let mut groups = Vec::new();
@@ -420,37 +495,28 @@ impl View {
         if groups.is_empty() {
             return view;
         }
-        let (row_height, extra_rows) = group_heights(available, groups.len());
-        let mut x = 0;
-        let mut y = 0;
-        let horizontal_widths = fit_widths(
-            groups
-                .iter()
-                .map(|group| column_width(group.iter().map(|list| fixed(list)))),
-            area.width,
-        );
-        for (row, (group, group_width)) in groups.into_iter().zip(horizontal_widths).enumerate() {
-            match board.axis {
-                Axis::Horizontal => {
-                    let (height, extra) = group_heights(available, group.len());
-                    y = 0;
-                    for (i, list) in group.iter().enumerate() {
-                        let height = height + i32::from(i < extra);
-                        let width = fixed(list).unwrap_or(group_width);
-                        view.push(list, Area::new(x, y, width, height));
-                        y += height - 1;
-                    }
-                    x += group_width - 1;
-                }
-                Axis::Vertical => {
-                    let row_height = row_height + i32::from(row < extra_rows);
-                    x = 0;
+        let fill = board.sizing == Sizing::Screen;
+        match board.axis {
+            Axis::Horizontal => {
+                view.place_stacks(&groups, fixed, preferred_height, available, fill);
+            }
+            Axis::Vertical => {
+                let row_heights = tile_heights(
+                    available,
+                    groups
+                        .iter()
+                        .map(|group| group.iter().filter_map(|list| preferred_height(list)).max()),
+                );
+                let mut y = 0;
+                for (group, row_height) in groups.iter().zip(row_heights) {
+                    let mut x = 0;
                     let widths = fit_widths(
                         group.iter().map(|list| match fixed(list) {
                             Some(width) => (width, false),
                             None => (0, true),
                         }),
                         area.width,
+                        fill,
                     );
                     for (list, width) in group.iter().zip(widths) {
                         view.push(list, Area::new(x, y, width, row_height));
@@ -458,13 +524,125 @@ impl View {
                     }
                     y += row_height - 1;
                 }
-                Axis::Grid => unreachable!(),
+                if fill {
+                    view.fill_rows();
+                }
             }
+            Axis::Grid => unreachable!(),
         }
         view
     }
 
-    fn place_grid(&mut self, board: &Board, fixed: impl Fn(&List) -> Option<i32>, available: i32) {
+    fn place_stacks(
+        &mut self,
+        groups: &[Vec<&List>],
+        fixed: impl Fn(&List) -> Option<i32>,
+        preferred_height: impl Fn(&List) -> Option<i32>,
+        available: i32,
+        fill: bool,
+    ) {
+        let available = groups.iter().fold(available, |height, group| {
+            height.max(1 + group.len() as i32 * (MIN_LIST_HEIGHT - 1))
+        });
+        let defaults = fit_widths(
+            groups
+                .iter()
+                .map(|group| stack_width(group.iter().map(|list| fixed(list)))),
+            self.area.width,
+            fill,
+        );
+        let mut columns: Vec<Vec<_>> = groups
+            .iter()
+            .map(|group| {
+                let heights =
+                    tile_heights(available, group.iter().map(|list| preferred_height(list)));
+                let mut y = 0;
+                group
+                    .iter()
+                    .zip(heights)
+                    .map(|(&list, height)| {
+                        let area = Area::new(0, y, 0, height);
+                        y += height - 1;
+                        (list, area)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let boundary_x = |tiles: &[(&List, Area)], nominal: i32| {
+            let manual = tiles
+                .iter()
+                .filter(|(list, _)| !list.collapsed)
+                .filter_map(|(list, area)| fixed(list).map(|width| area.x + width - 1))
+                .max();
+            let minimum = tiles
+                .iter()
+                .map(|(list, area)| {
+                    area.x
+                        + if list.collapsed {
+                            BOOKMARK_WIDTH
+                        } else {
+                            i32::from(MIN_WIDTH)
+                        }
+                        - 1
+                })
+                .max()
+                .unwrap();
+            if tiles.iter().all(|(list, _)| list.collapsed) {
+                minimum
+            } else {
+                manual.unwrap_or(nominal).max(minimum)
+            }
+        };
+
+        let mut nominal = 0;
+        for (index, width) in defaults.into_iter().enumerate() {
+            nominal += width - 1;
+            let (placed, remaining) = columns.split_at_mut(index + 1);
+            let left = &mut placed[index];
+            if let Some(right) = remaining.first_mut() {
+                let (mut left_start, mut right_start) = (0, 0);
+                // A shared horizontal edge separates independently movable divider segments.
+                while left_start < left.len() {
+                    let (mut left_end, mut right_end) = (left_start + 1, right_start + 1);
+                    while left[left_end - 1].1.bottom() != right[right_end - 1].1.bottom() {
+                        if left[left_end - 1].1.bottom() < right[right_end - 1].1.bottom() {
+                            left_end += 1;
+                        } else {
+                            right_end += 1;
+                        }
+                    }
+                    let x = boundary_x(&left[left_start..left_end], nominal);
+                    for (_, area) in &mut left[left_start..left_end] {
+                        area.w = x - area.x + 1;
+                    }
+                    for (_, area) in &mut right[right_start..right_end] {
+                        area.x = x;
+                    }
+                    (left_start, right_start) = (left_end, right_end);
+                }
+            } else {
+                let mut x = boundary_x(left, nominal);
+                if fill && left.iter().any(|(list, _)| !list.collapsed) {
+                    x = x.max(i32::from(self.area.width) - 1);
+                }
+                for (_, area) in left {
+                    area.w = x - area.x + 1;
+                }
+            }
+        }
+        for (list, area) in columns.into_iter().flatten() {
+            self.push(list, area);
+        }
+    }
+
+    fn place_grid(
+        &mut self,
+        board: &Board,
+        fixed: impl Fn(&List) -> Option<i32>,
+        preferred_height: impl Fn(&List) -> Option<i32>,
+        available: i32,
+    ) {
         let lists: Vec<_> = board.visible_lists().collect();
         if lists.is_empty() {
             return;
@@ -472,30 +650,24 @@ impl View {
         let balanced = (lists.len() - 1).isqrt() + 1;
         let fitting = ((i32::from(self.area.width) - 1) / (AUTO_MIN_WIDTH - 1)).max(1) as usize;
         let columns = balanced.min(fitting);
-        let widths = fit_widths(
-            (0..columns).map(|col| {
-                column_width(
-                    lists
-                        .iter()
-                        .skip(col)
-                        .step_by(columns)
-                        .map(|list| fixed(list)),
-                )
-            }),
-            self.area.width,
+        let heights = tile_heights(
+            available,
+            lists
+                .chunks(columns)
+                .map(|row| row.iter().filter_map(|list| preferred_height(list)).max()),
         );
-        let (height, extra) = group_heights(available, lists.len().div_ceil(columns));
         let mut y = 0;
-        for (row, lists) in lists.chunks(columns).enumerate() {
-            let height = height + i32::from(row < extra);
+        for (lists, height) in lists.chunks(columns).zip(heights) {
             let mut x = 0;
-            for (&list, &width) in lists.iter().zip(&widths) {
-                let pane_width = if list.collapsed {
-                    BOOKMARK_WIDTH
-                } else {
-                    width
-                };
-                self.push(list, Area::new(x, y, pane_width, height));
+            let widths = fit_widths(
+                lists
+                    .iter()
+                    .map(|list| fixed(list).map_or((0, true), |width| (width, false))),
+                self.area.width,
+                board.sizing == Sizing::Screen,
+            );
+            for (&list, width) in lists.iter().zip(widths) {
+                self.push(list, Area::new(x, y, width, height));
                 x += width - 1;
             }
             y += height - 1;
@@ -509,31 +681,166 @@ impl View {
             id: list.id,
             area,
             collapsed: list.collapsed,
+            height_divider: false,
         });
     }
 
+    fn fill_rows(&mut self) {
+        for row in self.panes.chunk_by_mut(|a, b| a.area.y == b.area.y) {
+            let extra = self.width - row.last().unwrap().area.right() - 1;
+            if let Some(index) = row.iter().rposition(|pane| !pane.collapsed) {
+                row[index].area.w += extra;
+                for pane in &mut row[index + 1..] {
+                    pane.area.x += extra;
+                }
+            }
+        }
+    }
+
+    fn divider(
+        &self,
+        origin: Pane,
+        forward: bool,
+        dimension: ResizeDimension,
+    ) -> Option<(Vec<Pane>, Vec<Pane>)> {
+        let origin = dimension.area(origin.area);
+        let x = if forward { origin.right() } else { origin.x };
+        let mut top = origin.y;
+        let mut bottom = origin.bottom();
+        let borders = |pane: &Pane| {
+            let area = dimension.area(pane.area);
+            area.x == x || area.right() == x
+        };
+        if dimension == ResizeDimension::Height && self.axis != Axis::Horizontal {
+            // Row-based layouts have one horizontal divider across the entire row.
+            top = 0;
+            bottom = self.width - 1;
+        }
+        loop {
+            let previous = (top, bottom);
+            for pane in self.panes.iter().filter(|pane| borders(pane)) {
+                let area = dimension.area(pane.area);
+                if area.y < bottom && area.bottom() > top {
+                    top = top.min(area.y);
+                    bottom = bottom.max(area.bottom());
+                }
+            }
+            if previous == (top, bottom) {
+                break;
+            }
+        }
+        let (left, right_side): (Vec<_>, Vec<_>) = self
+            .panes
+            .iter()
+            .copied()
+            .filter(|pane| {
+                let area = dimension.area(pane.area);
+                borders(pane) && area.y < bottom && area.bottom() > top
+            })
+            .partition(|pane| dimension.area(pane.area).right() == x);
+        if !left.iter().any(|pane| dimension.resizable(pane))
+            || !right_side.iter().any(|pane| dimension.resizable(pane))
+        {
+            return None;
+        }
+        Some(if forward {
+            (left, right_side)
+        } else {
+            (right_side, left)
+        })
+    }
+
+    pub fn resize_partition(&self, origin: Pane) -> (Vec<Pane>, Vec<Pane>) {
+        self.resize_partition_for(origin, ResizeDimension::Width)
+    }
+
+    fn resize_partition_for(
+        &self,
+        origin: Pane,
+        dimension: ResizeDimension,
+    ) -> (Vec<Pane>, Vec<Pane>) {
+        self.divider(origin, true, dimension)
+            .or_else(|| self.divider(origin, false, dimension))
+            .unwrap_or_else(|| (vec![origin], Vec::new()))
+    }
+
+    pub fn can_drag_width(&self, pane: Pane) -> bool {
+        self.divider(pane, true, ResizeDimension::Width).is_some()
+            || self.sizing == Sizing::Content
+                && self.divider(pane, false, ResizeDimension::Width).is_none()
+    }
+
+    pub fn can_drag_height(&self, pane: Pane) -> bool {
+        pane.height_divider
+    }
+
     pub fn resize_layout(&self, id: Id, width: u16) -> ResizeLayout {
+        self.resize_layout_for(id, width, ResizeDimension::Width)
+    }
+
+    pub fn resize_height_layout(&self, id: Id, height: u16) -> ResizeLayout {
+        self.resize_layout_for(id, height, ResizeDimension::Height)
+    }
+
+    fn resize_layout_for(&self, id: Id, size: u16, dimension: ResizeDimension) -> ResizeLayout {
         let mut widths: std::collections::BTreeMap<_, _> = self
             .panes
             .iter()
             .filter(|pane| !pane.collapsed)
             .map(|pane| (pane.id, pane.area.w as u16))
             .collect();
-        for pane in self.resize_members(id) {
-            widths.insert(pane.id, width);
+        let mut heights = if self.has_height_layout || dimension == ResizeDimension::Height {
+            self.panes
+                .iter()
+                .map(|pane| (pane.id, pane.area.h as u16))
+                .collect()
+        } else {
+            Default::default()
+        };
+        if let Some(origin) = self.pane(id).filter(|pane| dimension.resizable(pane)) {
+            let (members, neighbors) = self.resize_partition_for(origin, dimension);
+            let extent = |pane: &Pane| dimension.area(pane.area).w;
+            let mut lower = members
+                .iter()
+                .map(|pane| dimension.minimum(pane) - extent(pane))
+                .max()
+                .unwrap();
+            let mut upper = members
+                .iter()
+                .map(|pane| i32::from(u16::MAX) - extent(pane))
+                .min()
+                .unwrap();
+            for pane in &neighbors {
+                lower = lower.max(extent(pane) - i32::from(u16::MAX));
+                upper = upper.min(extent(pane) - dimension.minimum(pane));
+            }
+            let delta = if neighbors.is_empty()
+                && (self.sizing == Sizing::Screen || dimension == ResizeDimension::Height)
+            {
+                0
+            } else {
+                (i32::from(size) - extent(&origin)).clamp(lower, upper)
+            };
+            let sizes = if dimension == ResizeDimension::Width {
+                &mut widths
+            } else {
+                &mut heights
+            };
+            for pane in members.into_iter().filter(|pane| dimension.resizable(pane)) {
+                sizes.insert(pane.id, (extent(&pane) + delta) as u16);
+            }
+            for pane in neighbors
+                .into_iter()
+                .filter(|pane| dimension.resizable(pane))
+            {
+                sizes.insert(pane.id, (extent(&pane) - delta) as u16);
+            }
         }
         ResizeLayout {
             viewport: self.area.width,
             widths,
+            heights,
         }
-    }
-
-    pub fn resize_members(&self, id: Id) -> impl Iterator<Item = Pane> + '_ {
-        let origin = self.pane(id);
-        self.panes.iter().copied().filter(move |pane| {
-            !pane.collapsed
-                && (pane.id == id || self.grid && origin.is_some_and(|a| pane.area.x == a.area.x))
-        })
     }
 
     pub fn pane(&self, id: Id) -> Option<Pane> {
@@ -641,10 +948,11 @@ impl View {
     }
 }
 
-fn column_width(widths: impl Iterator<Item = Option<i32>>) -> (i32, bool) {
-    widths.fold((0, false), |(widest, auto), width| {
+fn stack_width(widths: impl Iterator<Item = Option<i32>>) -> (i32, bool) {
+    let (widest, auto) = widths.fold((0, false), |(widest, auto), width| {
         (widest.max(width.unwrap_or(0)), auto || width.is_none())
-    })
+    });
+    (if auto { 0 } else { widest }, auto)
 }
 
 fn group_heights(available: i32, count: usize) -> (i32, usize) {
@@ -654,8 +962,44 @@ fn group_heights(available: i32, count: usize) -> (i32, usize) {
     (height, (available - used).max(0) as usize)
 }
 
-fn fit_widths(columns: impl Iterator<Item = (i32, bool)>, available: u16) -> Vec<i32> {
-    let columns: Vec<_> = columns
+fn tile_heights(available: i32, preferences: impl Iterator<Item = Option<i32>>) -> Vec<i32> {
+    let preferences: Vec<_> = preferences.collect();
+    let (height, extra) = group_heights(available, preferences.len());
+    let defaults: Vec<_> = (0..preferences.len())
+        .map(|row| height + i32::from(row < extra))
+        .collect();
+    if preferences.iter().all(Option::is_none) {
+        return defaults;
+    }
+    // Preserve the distribution of space above the minimum height when the terminal size changes.
+    let weights: Vec<_> = preferences
+        .into_iter()
+        .zip(&defaults)
+        .map(|(preferred, &default)| {
+            i64::from((preferred.unwrap_or(default) - MIN_LIST_HEIGHT).max(0))
+        })
+        .collect();
+    let total: i64 = weights.iter().sum();
+    if total == 0 {
+        return defaults;
+    }
+    let budget = i64::from(defaults.iter().sum::<i32>() - MIN_LIST_HEIGHT * defaults.len() as i32);
+    let mut cumulative = 0;
+    let mut assigned = 0;
+    weights
+        .into_iter()
+        .map(|weight| {
+            cumulative += weight;
+            let next = cumulative * budget / total;
+            let height = MIN_LIST_HEIGHT + (next - assigned) as i32;
+            assigned = next;
+            height
+        })
+        .collect()
+}
+
+fn fit_widths(columns: impl Iterator<Item = (i32, bool)>, available: u16, fill: bool) -> Vec<i32> {
+    let mut columns: Vec<_> = columns
         .map(|(width, auto)| {
             (
                 if auto {
@@ -670,6 +1014,15 @@ fn fit_widths(columns: impl Iterator<Item = (i32, bool)>, available: u16) -> Vec
     let used = columns.iter().map(|(width, _)| width - 1).sum::<i32>() + 1;
     let mut flexible = columns.iter().filter(|(_, auto)| *auto).count() as i32;
     let mut extra = (i32::from(available) - used).max(0);
+    if flexible == 0 && fill {
+        if let Some((width, _)) = columns
+            .iter_mut()
+            .rev()
+            .find(|(width, _)| *width > BOOKMARK_WIDTH)
+        {
+            *width += extra;
+        }
+    }
     columns
         .into_iter()
         .map(|(width, auto)| {

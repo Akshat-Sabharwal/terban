@@ -5,8 +5,8 @@ use crate::{
         COMPLETED_ROW, CONTRAST_ROW, FIRST_STATUS_ROW, LIST_BACKGROUND_ROW, THEME_ROW,
     },
     layout::{
-        shorten, single, tag_rows, wrap_lines, Area, CardLines, Pane, TagChip, View, MIN_TERMINAL,
-        TAG_PADDING,
+        shorten, single, tag_rows, wrap_lines, Area, CardLines, Pane, TagChip, View, CARD_BORDER,
+        CARD_INSET_X, MIN_TERMINAL, TAG_PADDING,
     },
     model::{tag_key, Id, Rgb, Settings, Status, Tag, ThemePreset, MAX_TAGS},
 };
@@ -354,6 +354,12 @@ fn footer(frame: &mut Frame, app: &App, view: &View, hits: &mut Hits) {
 
     let (message, color) = match app.gesture.filter(|g| g.active).map(|g| g.drag) {
         Some(Drag::Width { preview, .. }) => (format!("List width · {preview} columns"), ACCENT),
+        Some(Drag::Height { list, preview, .. }) => {
+            let height = view
+                .pane(list)
+                .map_or(i32::from(preview), |pane| pane.area.h);
+            (format!("List height · {height} rows"), ACCENT)
+        }
         Some(Drag::Card(_, _)) => ("Drop at the insertion line · Esc cancels".into(), ACCENT),
         Some(Drag::List(_)) => ("Drop on another list · Esc cancels".into(), ACCENT),
         _ if app.message.is_some() => {
@@ -472,10 +478,21 @@ impl Canvas<'_, '_> {
     fn line(&mut self, x: i32, y: i32, width: i32, line: &str, style: Style) {
         if let Some(rect) = self.clipped(Area::new(x, y, width, 1)) {
             let offset = i32::from(rect.x) - i32::from(self.view.area.x) + self.pan.0 - x;
-            if offset == 0 {
-                text(self.frame, rect, line, style);
+            let clipped;
+            let line = if offset == 0 {
+                line
             } else {
-                text(self.frame, rect, &clip_left(line, offset as usize), style);
+                clipped = clip_left(line, offset as usize);
+                &clipped
+            };
+            let buffer = self.frame.buffer_mut();
+            let (end, _) = buffer.set_stringn(rect.x, rect.y, line, usize::from(rect.width), style);
+            if let Some(background) = style.bg {
+                // Ratatui resets the extra cells occupied by wide graphemes.
+                buffer.set_style(
+                    Rect::new(rect.x, rect.y, end - rect.x, 1),
+                    Style::new().bg(background),
+                );
             }
         }
     }
@@ -535,6 +552,7 @@ fn draw_board(
     for pane in &view.panes {
         if view.clipped(app.pan, pane.area).is_some() {
             draw_pane(&mut canvas, app, *pane, settings, theme);
+            draw_height_resize(&mut canvas, app, *pane);
         }
         let area = pane.actions_button();
         if let Some(rect) = canvas.clipped(area) {
@@ -741,7 +759,7 @@ fn draw_pane(
         let selected = (focused && state.row == row) || moving || input.is_some();
         if card.is_some() && (selected || item.lines.expandable) {
             canvas.clip = None;
-            let y = (rect.y + 1).clamp(body.y, body.bottom());
+            let y = (rect.y + CARD_BORDER).clamp(body.y, body.bottom());
             let glyph = if item.lines.expanded {
                 "▾"
             } else if item.lines.expandable {
@@ -758,12 +776,11 @@ fn draw_pane(
             canvas.clip = Some(body);
         }
         let status = card.map_or(Status::Todo, |card| card.status);
-        let status_rgb = settings.palette[status.index()];
         draw_card(
             canvas,
             rect,
             CardStyle {
-                outline: rgb(status_rgb),
+                outline: status_color(settings, status),
                 heading: theme.headings,
                 metadata: theme.metadata,
                 selected,
@@ -787,25 +804,23 @@ fn draw_bookmark(canvas: &mut Canvas<'_, '_>, app: &App, pane: Pane, title: &str
     let area = pane.area;
     let x = area.x + 1;
     let width = area.w - 2;
+    let content = pane.collapse_button();
     let hover = app
         .mouse
         .and_then(|p| canvas.view.point(app.pan, p.x, p.y))
         .is_some_and(|(x, y)| pane.collapse_button().contains(x, y));
     let focused = app.focus == Some(pane.id);
     let background = if hover || focused { BAR } else { LIST };
-    canvas.fill(
-        Area::new(x, area.y + 1, width, area.h - 2),
-        pen(TEXT, background),
-    );
+    canvas.fill(content, pen(TEXT, background));
     canvas.cell(area.x + 2, area.y + 1, "›", bold(pen(ACCENT, background)));
     if pinned {
         canvas.cell(x, area.y + 2, PIN, bold(pen(ACCENT, BAR)));
     }
     let label = single(title);
     let mut glyphs = label.graphemes(true).peekable();
-    for y in area.y + 2..area.bottom() {
+    for y in area.y + 2..=content.bottom() {
         let Some(glyph) = glyphs.next() else { break };
-        let glyph = if y == area.bottom() - 1 && glyphs.peek().is_some() {
+        let glyph = if y == content.bottom() && glyphs.peek().is_some() {
             "…"
         } else {
             glyph
@@ -829,6 +844,9 @@ fn draw_resize(
     pointer: Option<(i32, i32)>,
     focused: bool,
 ) {
+    if !canvas.view.can_drag_width(pane) {
+        return;
+    }
     let rail = pane.resize();
     let dragging = app.gesture.is_some_and(|gesture| {
         gesture.active && matches!(gesture.drag, Drag::Width { list, .. } if list == pane.id)
@@ -848,6 +866,38 @@ fn draw_resize(
     }
 }
 
+fn draw_height_resize(canvas: &mut Canvas<'_, '_>, app: &App, pane: Pane) {
+    if !canvas.view.can_drag_height(pane) {
+        return;
+    }
+    let rail = pane.resize_height();
+    let Some(visible) = canvas.clipped(rail) else {
+        return;
+    };
+    let dragging = app.gesture.is_some_and(|gesture| {
+        gesture.active && matches!(gesture.drag, Drag::Height { list, .. } if list == pane.id)
+    });
+    let hover = dragging
+        || app
+            .mouse
+            .and_then(|point| canvas.view.point(app.pan, point.x, point.y))
+            .is_some_and(|(x, y)| rail.contains(x, y));
+    let focused = app.focus == Some(pane.id);
+    let color = if hover || focused { ACCENT } else { QUIET };
+    if hover {
+        canvas.fill(rail, pen(color, LIST));
+    }
+    let start = canvas.pan.0 + i32::from(visible.x - canvas.view.area.x);
+    for x in start..start + i32::from(visible.width) {
+        let glyph = if x == start && (hover || focused) {
+            "↕"
+        } else {
+            "┈"
+        };
+        canvas.cell(x, rail.y, glyph, pen(color, LIST));
+    }
+}
+
 fn draw_list_scrollbar(
     canvas: &mut Canvas<'_, '_>,
     pane: Pane,
@@ -857,7 +907,7 @@ fn draw_list_scrollbar(
 ) {
     let bar = pane.scrollbar();
     let first = bar.y + 2;
-    let travel = bar.h - 5;
+    let travel = (bar.h - 5).max(0);
     let thumb = first + (i64::from(top) * i64::from(travel) / i64::from(max)) as i32;
     for y in first..bar.bottom() - 1 {
         let (glyph, color) = if y == thumb {
@@ -896,14 +946,13 @@ struct CardStyle<'a> {
 }
 
 fn card_frame(canvas: &mut Canvas<'_, '_>, area: Area, style: &CardStyle<'_>) {
-    let interior = Area::new(area.x + 1, area.y + 1, area.w - 2, area.h - 2);
-    let rule = "─".repeat((area.w - 2) as usize);
     let mut border = pen(style.outline, LIST);
     if style.selected {
         border = bold(border);
     }
+    let rule = "─".repeat((area.w - 2) as usize);
     canvas.line(area.x, area.y, area.w, &format!("╭{rule}╮"), border);
-    for y in canvas.rows(Area::new(area.x, interior.y, area.w, interior.h)) {
+    for y in canvas.rows(Area::new(area.x, area.y + 1, area.w, area.h - 2)) {
         canvas.cell(area.x, y, "│", border);
         canvas.cell(area.right(), y, "│", border);
     }
@@ -918,15 +967,15 @@ fn draw_card(
     input: Option<&Input>,
 ) {
     card_frame(canvas, area, &style);
-    let width = area.w - 4;
-    let x = area.x + 2;
-    let content_y = area.y + 1;
+    let width = area.w - 2 * CARD_INSET_X;
+    let x = area.x + CARD_INSET_X;
+    let content_y = area.y + CARD_BORDER;
     let title_indent = lines.title_indent as i32;
     let (title_x, title_width) = (x + title_indent, width - title_indent);
     if title_indent > 0 {
-        canvas.cell(x, content_y, PIN, bold(pen(ACCENT, BAR)));
+        canvas.cell(x, content_y, PIN, bold(pen(ACCENT, LIST)));
     }
-    for y in canvas.rows(Area::new(x, content_y, width, area.h - 2)) {
+    for y in canvas.rows(Area::new(x, content_y, width, area.h - 2 * CARD_BORDER)) {
         let row = (y - content_y) as usize;
         let heading = pen(TEXT, LIST).add_modifier(style.heading);
         if let Some(input) = input.filter(|_| row == 0) {
@@ -1186,19 +1235,53 @@ fn overlay(frame: &mut Frame, app: &App, view: &View, hits: &mut Hits) -> Option
                 };
                 format!("{current}  {}", single(&board.title))
             });
-            menu(
+            let (rename, delete) = if body.width >= 36 {
+                ("[Rename]", "[Delete]")
+            } else {
+                ("[r]", "[x]")
+            };
+            let rename_width = rename.width() as u16;
+            let delete_width = delete.width() as u16;
+            let titles_area = Rect::new(
+                body.x,
+                body.y,
+                body.width - rename_width - delete_width - 2,
+                body.height,
+            );
+            let shown = menu(
                 frame,
                 app,
                 hits,
-                body,
+                titles_area,
                 titles,
                 app.workspace.boards.len(),
                 *row,
             );
-            let help = app.message.as_ref().map_or(
-                "Enter open · r rename · x delete · z undo",
-                |(message, _)| message.as_str(),
-            );
+            for (offset, index) in shown.enumerate() {
+                let y = body.y + offset as u16;
+                button(
+                    frame,
+                    app,
+                    hits,
+                    Rect::new(titles_area.right() + 1, y, rename_width, 1),
+                    rename,
+                    Action::RenameBoard(index),
+                );
+                button(
+                    frame,
+                    app,
+                    hits,
+                    Rect::new(body.right() - delete_width, y, delete_width, 1),
+                    delete,
+                    Action::DeleteBoard(index),
+                );
+            }
+            let help = app
+                .message
+                .as_ref()
+                .map_or("r Rename  x Delete  z Undo", |(message, _)| {
+                    message.as_str()
+                });
             hint(frame, app, area, help);
             modal_buttons(
                 frame,
@@ -1957,7 +2040,7 @@ fn menu(
     titles: impl Iterator<Item = String>,
     count: usize,
     row: usize,
-) {
+) -> std::ops::Range<usize> {
     let rows = usize::from(body.height);
     let start = row
         .saturating_sub(rows.saturating_sub(1))
@@ -1975,6 +2058,7 @@ fn menu(
         );
         hits.push((rect, Action::Menu(i)));
     }
+    start..count.min(start + rows)
 }
 
 fn render_scrolled(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, offset: usize) -> usize {
@@ -2138,7 +2222,8 @@ const HELP: &[(&str, &[Shortcut])] = &[
             ("v", "Cycle horizontal, vertical, and grid layouts"),
             ("c", "Collapse or expand a list"),
             ("s", "Group lists in horizontal or vertical layout"),
-            ("+ / − / drag edge", "Resize a list or grid column"),
+            ("+ / − / drag edge", "Resize adjoining tiles horizontally"),
+            ("Drag divider ↕", "Resize adjoining tiles vertically"),
             ("0", "Restore automatic width"),
             ("F / C", "Fit lists to screen / content"),
             ("P", "Pin or unpin a list ⚑"),

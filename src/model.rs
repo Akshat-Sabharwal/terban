@@ -16,6 +16,7 @@ use std::{
 pub type Id = u64;
 pub const MIN_WIDTH: u16 = 19;
 pub const MAX_TAGS: usize = 3;
+pub const DEFAULT_BOARD_TITLE: &str = "My board";
 const OLD_DEFAULT_WIDTH: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -151,6 +152,8 @@ pub struct Archived {
 pub struct ResizeLayout {
     pub viewport: u16,
     pub widths: BTreeMap<Id, u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heights: BTreeMap<Id, u16>,
 }
 
 pub type Rgb = [u8; 3];
@@ -613,7 +616,7 @@ impl Store {
             Ok(bytes) => decode(&bytes)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let workspace = read_legacy(legacy)?
-                    .unwrap_or_else(|| Workspace::new(Board::new(1, "My board".into())));
+                    .unwrap_or_else(|| Workspace::new(Board::new(1, DEFAULT_BOARD_TITLE.into())));
                 (workspace, true)
             }
             Err(err) => return Err(err),
@@ -723,7 +726,7 @@ fn read_legacy(path: Option<&Path>) -> io::Result<Option<Workspace>> {
             let (workspace, _) = decode(&bytes)
                 .map_err(|err| invalid(format!("could not import {}: {err}", path.display())))?;
             let untouched = workspace.boards.len() == 1
-                && workspace.boards[0].title == "My board"
+                && workspace.boards[0].title == DEFAULT_BOARD_TITLE
                 && workspace.boards[0].archive.is_empty()
                 && workspace.boards[0].next_id == 4
                 && workspace.boards[0]

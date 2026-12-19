@@ -176,6 +176,89 @@ fn json_migrates_legacy_cards_and_reopens_the_latest_board() -> io::Result<()> {
 }
 
 #[test]
+fn board_picker_mouse_actions_target_the_clicked_board_and_persist() -> io::Result<()> {
+    let root = Temp::new()?;
+    let path = root.0.join("boards.json");
+    let (store, _) = Store::open(&path, None)?;
+    let mut app = App::new(demo(), Some(store));
+    let screen = Rect::new(0, 0, 34, 18);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let mut click = |app: &mut App, matches: &dyn Fn(Action) -> bool| -> io::Result<()> {
+        let view = app.view(screen);
+        app.fit(&view);
+        let mut hits = Vec::new();
+        terminal.draw(|frame| hits = ui::draw(frame, app, &view))?;
+        let (rect, _) = hits.iter().find(|(_, action)| matches(*action)).unwrap();
+        app.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), (rect.x, rect.y)),
+            &view,
+            &hits,
+            screen,
+        );
+        Ok(())
+    };
+
+    let original = app.board().clone();
+    key(&mut app, screen, KeyCode::Char('B'));
+    click(&mut app, &|action| matches!(action, Action::NewBoard))?;
+    app.paste("Personal");
+    key(&mut app, screen, KeyCode::Enter);
+    let personal = app.board().id;
+    assert_ne!(personal, original.id);
+    assert!(app.board().lists.is_empty());
+
+    key(&mut app, screen, KeyCode::Char('B'));
+    click(&mut app, &|action| matches!(action, Action::RenameBoard(0)))?;
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::Prompt(Prompt::RenameBoard(id), _)) if id == original.id
+    ));
+    app.key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &app.view(screen),
+    );
+    app.paste("Renamed studio");
+    click(&mut app, &|action| matches!(action, Action::Save))?;
+    assert_eq!(app.board().id, personal);
+    assert_eq!(app.workspace.boards[0].title, "Renamed studio");
+
+    key(&mut app, screen, KeyCode::Char('B'));
+    click(&mut app, &|action| matches!(action, Action::DeleteBoard(0)))?;
+    assert_eq!(app.workspace.boards.len(), 1);
+    assert_eq!(app.board().id, personal);
+    key(&mut app, screen, KeyCode::Char('z'));
+    assert_eq!(app.workspace.boards[0].lists, original.lists);
+    click(&mut app, &|action| matches!(action, Action::Menu(0)))?;
+    assert_eq!(app.board().id, original.id);
+    key(&mut app, screen, KeyCode::Char('B'));
+    click(&mut app, &|action| matches!(action, Action::DeleteBoard(0)))?;
+    assert_eq!(app.board().id, personal);
+    key(&mut app, screen, KeyCode::Char('z'));
+    click(&mut app, &|action| matches!(action, Action::DeleteBoard(1)))?;
+    assert_eq!(app.board().id, original.id);
+    assert_eq!(app.workspace.boards.len(), 1);
+
+    drop(app);
+    let (store, reopened) = Store::open(&path, None)?;
+    assert_eq!(reopened.recent, original.id);
+    assert_eq!(reopened.boards.len(), 1);
+    assert_eq!(reopened.boards[0].title, "Renamed studio");
+    assert_eq!(reopened.boards[0].lists, original.lists);
+
+    let mut app = App::new(reopened, Some(store));
+    key(&mut app, screen, KeyCode::Char('B'));
+    click(&mut app, &|action| matches!(action, Action::DeleteBoard(0)))?;
+    assert_eq!(app.workspace.boards.len(), 1);
+    assert_ne!(app.board().id, original.id);
+    assert!(app.board().lists.is_empty());
+    key(&mut app, screen, KeyCode::Char('z'));
+    click(&mut app, &|action| matches!(action, Action::Menu(0)))?;
+    assert_eq!(app.board().id, original.id);
+    assert_eq!(app.board().lists, original.lists);
+    Ok(())
+}
+
+#[test]
 fn fresh_board_has_no_lists() {
     let app = App::new(Workspace::new(Board::new(1, "New".into())), None);
     assert!(app.board().lists.is_empty());
@@ -233,10 +316,10 @@ fn auto_widths_fill_the_terminal_and_overflow_pans() -> io::Result<()> {
 }
 
 #[test]
-fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
+fn cards_wrap_inside_single_status_borders_without_fill() -> io::Result<()> {
     let mut board = Board::new(1, "Board".into());
     board.add_list("List".into());
-    for title in ["Short title", "With more card content"] {
+    for title in ["短 title", "With more card content"] {
         let id = board.id();
         board.lists[0].cards.push(crate::model::Card {
             id,
@@ -249,10 +332,11 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
         .labels
         .push("release planning notes".into());
     board.lists[0].cards[1].expanded = true;
+    board.lists[0].cards[1].status = crate::model::Status::Doing;
     board.lists[0].cards[1].notes =
         "First line\nSecond line with text that wraps on narrow terminals".into();
     let mut app = App::new(Workspace::new(board), None);
-    let screen = Rect::new(0, 0, 55, 24);
+    let screen = Rect::new(0, 0, 55, 28);
     let initial = app.view(screen);
     let initially_collapsed = &initial.stack(initial.panes[0].id).items[1];
     assert_eq!(initially_collapsed.lines.tags.len(), 1);
@@ -268,25 +352,41 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
     );
     app.fit(&view);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
-    terminal.draw(|frame| {
-        ui::draw(frame, &mut app, &view);
-    })?;
-    let buf = terminal.backend().buffer();
     let x = pane.body().x as u16;
     let y = pane.body().y as u16 + view.area.y;
-    let border = buf.cell((x, y)).unwrap();
-    let inside = buf.cell((x + 1, y + 1)).unwrap();
-    assert_eq!(border.symbol(), "╭");
-    assert_eq!(border.bg, Color::Rgb(28, 29, 33));
-    assert_eq!(inside.bg, border.bg);
+    let list_background = Color::Rgb(28, 29, 33);
+    terminal.draw(|frame| {
+        ui::draw(frame, &mut app, &view);
+        let trailing_cell = frame.buffer_mut().cell((x + 3, y + 1)).unwrap();
+        assert_eq!(trailing_cell.bg, list_background);
+    })?;
+    let buf = terminal.backend().buffer();
+    let right = pane.body().right() as u16;
+    for (position, symbol) in [
+        ((x, y), "╭"),
+        ((right, y), "╮"),
+        ((x, y + 1), "│"),
+        ((right, y + 1), "│"),
+        ((x, y + 2), "╰"),
+        ((right, y + 2), "╯"),
+    ] {
+        let border = buf.cell(position).unwrap();
+        assert_eq!(border.symbol(), symbol);
+        assert_eq!(border.fg, Color::Rgb(139, 151, 166));
+        assert_eq!(border.bg, list_background);
+    }
+    assert_eq!(buf.cell((x + 1, y + 1)).unwrap().symbol(), " ");
+    let title = buf.cell((x + 2, y + 1)).unwrap();
+    assert_eq!(title.symbol(), "短");
+    assert_eq!(title.bg, list_background);
     assert_eq!(stack.items[1].start, stack.items[0].end());
     assert_eq!(buf.cell((x - 1, y + 1)).unwrap().symbol(), " ");
-    let inline_x = x + 2 + (pane.body().w - 4) as u16 - 10;
+    let inline_x = right - 1 - 10;
     let inline = (inline_x..inline_x + 10)
         .map(|column| buf.cell((column, y + 1)).unwrap().symbol())
         .collect::<String>();
     assert_eq!(inline, " qa   ops ");
-    assert_eq!(buf.cell((inline_x + 4, y + 1)).unwrap().bg, border.bg);
+    assert_eq!(buf.cell((inline_x + 4, y + 1)).unwrap().bg, list_background);
     let tag_y = y + stack.items[1].start as u16 + 3;
     let chip = (x + 2..x + 26)
         .map(|column| {
@@ -298,14 +398,20 @@ fn cards_wrap_with_list_background_inside_the_outline() -> io::Result<()> {
     assert_eq!(chip, " release planning notes ");
     let cap = buf.cell((x + 2, tag_y - 1)).unwrap();
     assert_eq!(cap.symbol(), "▄");
-    assert_eq!(cap.bg, border.bg);
+    assert_eq!(cap.bg, list_background);
     assert_eq!(cap.fg, buf.cell((x + 2, tag_y)).unwrap().bg);
     assert_eq!(buf.cell((x + 2, tag_y - 2)).unwrap().symbol(), "W");
     let margin = buf.cell((x + 3, tag_y + 1)).unwrap();
     assert_eq!(margin.symbol(), " ");
-    assert_eq!(margin.bg, border.bg);
-    assert_eq!(buf.cell((x - 1, y)).unwrap().bg, border.bg);
-    assert_eq!(border.fg, Color::Rgb(139, 151, 166));
+    assert_eq!(margin.bg, list_background);
+    assert_eq!(buf.cell((x - 1, y)).unwrap().bg, list_background);
+    let bottom = y + stack.items[1].end() as u16;
+    let border = buf.cell((x + 2, bottom - 1)).unwrap();
+    assert_eq!(border.symbol(), "─");
+    assert_eq!(border.fg, Color::Rgb(121, 158, 197));
+    assert_eq!(border.bg, list_background);
+    assert_eq!(buf.cell((x + 1, bottom)).unwrap().bg, list_background);
+    assert_eq!(buf.cell((right + 1, y + 1)).unwrap().bg, list_background);
     assert_eq!(buf.cell((x - 1, tag_y - 2)).unwrap().symbol(), "▾");
     assert_eq!(buf.cell((0, screen.height - 1)).unwrap().bg, Color::Reset);
     assert_eq!(
@@ -368,6 +474,7 @@ fn overflowing_card_expands_on_click_and_collapses_when_list_focus_moves() {
     let screen = Rect::new(0, 0, 100, 24);
     let mut workspace = demo();
     let title = "A long card title that needs more than one line";
+    workspace.boards[0].lists[0].cards[0].title = "First".into();
     workspace.boards[0].lists[0].cards[1].title = title.into();
     workspace.boards[0].lists[1].cards[0].title = title.into();
     let mut app = App::new(workspace, None);
@@ -396,6 +503,7 @@ fn overflowing_card_expands_on_click_and_collapses_when_list_focus_moves() {
     let selected = app.view(screen);
     let expanded = &selected.stack(pane.id).items[1];
     assert_eq!(expanded.lines.title.join(" "), title);
+    assert_eq!(expanded.start, compact.start);
     assert!(expanded.height > compact.height);
     assert_eq!(selected.panes[0].area.w, pane.area.w);
     assert_eq!(selected.panes[1].area.w, other.area.w);
@@ -409,6 +517,46 @@ fn overflowing_card_expands_on_click_and_collapses_when_list_focus_moves() {
         title
     );
     assert_eq!(app.board(), &original);
+}
+
+#[test]
+fn clipped_tag_wraps_below_the_title_only_while_selected() {
+    let screen = Rect::new(0, 0, 100, 24);
+    let mut workspace = demo();
+    let tag = "packaging and release coordination";
+    let cards = &mut workspace.boards[0].lists[0].cards;
+    cards[0].title = "First".into();
+    cards[1].title = "Second".into();
+    cards[1].labels = vec![tag.into()];
+    let mut app = App::new(workspace, None);
+    let compact = app.view(screen);
+    let pane = compact.panes[0];
+    let short = &compact.stack(pane.id).items[1];
+    assert!(short.lines.tags[0][0].text.ends_with('…'));
+
+    key(&mut app, screen, KeyCode::Down);
+    let selected = app.view(screen);
+    let stack = selected.stack(pane.id);
+    let expanded = &stack.items[1];
+    let fragments: Vec<_> = expanded.lines.tags.iter().flatten().collect();
+    assert_eq!(expanded.lines.title, ["Second"]);
+    assert_eq!(expanded.start, short.start);
+    assert!(expanded.height > short.height);
+    assert_eq!(stack.items[2].start, expanded.end());
+    assert_eq!(selected.panes[0].area.w, pane.area.w);
+    assert!(fragments.iter().all(|chip| chip.name == tag));
+    assert_eq!(
+        fragments
+            .iter()
+            .map(|chip| chip.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        tag
+    );
+
+    key(&mut app, screen, KeyCode::Up);
+    let collapsed = app.view(screen);
+    assert_eq!(collapsed.stack(pane.id).items[1].height, short.height);
 }
 
 #[test]
@@ -622,7 +770,362 @@ fn fit_screen_clears_manual_widths_and_balances_lists() {
 }
 
 #[test]
-fn grid_aligns_columns_and_resizes_them_together() {
+fn stacked_lists_move_the_shared_divider_of_a_spanning_tile() {
+    let screen = Rect::new(0, 0, 100, 30);
+    let wider = Rect::new(0, 0, 104, 30);
+    let mut workspace = demo();
+    workspace.boards[0].lists[1].stacked = true;
+    let mut app = App::new(workspace, None);
+    let view = app.view(screen);
+    let [a, b, c] = view.panes[..] else {
+        panic!("expected two stacked lists and a neighboring column");
+    };
+    let auto = app.view(wider);
+    let start = (b.resize().x as u16, view.area.y + b.area.y as u16 + 2);
+    let end = (start.0 + 8, start.1);
+
+    app.fit(&view);
+    app.mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), start),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    app.mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), end),
+        &view,
+        &Vec::new(),
+        screen,
+    );
+    let preview = app.view(screen);
+    assert_eq!(preview.pane(a.id).unwrap().area.w, a.area.w + 8);
+    assert_eq!(preview.pane(b.id).unwrap().area.w, b.area.w + 8);
+    assert_eq!(preview.pane(c.id).unwrap().area.w, c.area.w - 8);
+    assert_eq!(preview.width, i32::from(screen.width));
+    assert_eq!(app.board().lists[1].fixed_width, None);
+    app.mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), end),
+        &preview,
+        &Vec::new(),
+        screen,
+    );
+    assert_eq!(app.board().lists[1].fixed_width, Some(b.area.w as u16 + 8));
+    assert_eq!(app.board().lists[0].fixed_width, Some(a.area.w as u16 + 8));
+
+    let reflowed = app.view(wider);
+    let top = reflowed.pane(a.id).unwrap().area;
+    let bottom = reflowed.pane(b.id).unwrap().area;
+    let neighbor = reflowed.pane(c.id).unwrap().area;
+    assert_eq!(top.w, a.area.w + 8);
+    assert_eq!(bottom.w, b.area.w + 8);
+    assert_eq!(neighbor.w, c.area.w - 4);
+    assert_eq!(top.x, bottom.x);
+    assert_eq!(top.bottom(), bottom.y);
+    assert_eq!(bottom.right(), neighbor.x);
+
+    key(&mut app, wider, KeyCode::Char('0'));
+    assert_eq!(
+        app.view(wider).pane(b.id).unwrap().area.w,
+        auto.pane(b.id).unwrap().area.w
+    );
+}
+
+#[test]
+fn matching_stacks_move_only_their_shared_divider_segment() {
+    let screen = Rect::new(0, 0, 100, 30);
+    let mut board = Board::new(1, "Stacks".into());
+    for row in 0..4 {
+        board.add_list(format!("List {row}"));
+    }
+    board.lists[1].stacked = true;
+    board.lists[3].stacked = true;
+    let mut app = App::new(Workspace::new(board), None);
+    let initial = app.view(screen);
+    let [a, b, c, d] = initial.panes[..] else {
+        panic!("expected four tiles")
+    };
+    key(&mut app, screen, KeyCode::Tab);
+    key(&mut app, screen, KeyCode::Char('+'));
+    let resized = app.view(screen);
+    assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w);
+    assert_eq!(resized.pane(c.id).unwrap().area.x, c.area.x);
+    assert_eq!(resized.pane(b.id).unwrap().area.w, b.area.w + 4);
+    assert_eq!(resized.pane(d.id).unwrap().area.w, d.area.w - 4);
+    assert_eq!(
+        resized.pane(b.id).unwrap().area.right(),
+        resized.pane(d.id).unwrap().area.x
+    );
+    assert_eq!(resized.width, i32::from(screen.width));
+
+    // Once the width dividers are staggered, the horizontal divider spans both columns.
+    let height_layout = resized.resize_height_layout(a.id, (a.area.h + 2) as u16);
+    let vertically_resized = crate::layout::View::new(screen, app.board(), Some(&height_layout));
+    for pane in [a, c] {
+        assert_eq!(
+            vertically_resized.pane(pane.id).unwrap().area.h,
+            pane.area.h + 2
+        );
+    }
+    for pane in [b, d] {
+        assert_eq!(
+            vertically_resized.pane(pane.id).unwrap().area.h,
+            pane.area.h - 2
+        );
+    }
+    for pane in &resized.panes {
+        assert_eq!(
+            vertically_resized.pane(pane.id).unwrap().area.w,
+            pane.area.w
+        );
+    }
+
+    // The right tile's keyboard resize uses its left divider.
+    key(&mut app, screen, KeyCode::Tab);
+    key(&mut app, screen, KeyCode::Tab);
+    key(&mut app, screen, KeyCode::Char('+'));
+    let restored = app.view(screen);
+    assert_eq!(restored.pane(b.id).unwrap().area.w, b.area.w);
+    assert_eq!(restored.pane(d.id).unwrap().area.w, d.area.w);
+    for _ in 0..20 {
+        key(&mut app, screen, KeyCode::Char('+'));
+    }
+    let resized = app.view(screen);
+    assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w);
+    assert_eq!(
+        resized.pane(b.id).unwrap().area.w,
+        i32::from(crate::model::MIN_WIDTH)
+    );
+    assert_eq!(
+        resized.pane(b.id).unwrap().area.right(),
+        resized.pane(d.id).unwrap().area.x
+    );
+    assert_eq!(resized.width, i32::from(screen.width));
+}
+
+#[test]
+fn stacked_height_handle_resizes_adjacent_tiles_and_preserves_widths() -> io::Result<()> {
+    let screen = Rect::new(0, 0, 100, 40);
+    let root = Temp::new()?;
+    let path = root.0.join("boards.json");
+    let (store, _) = Store::open(&path, None)?;
+    let mut board = Board::new(1, "Stacks".into());
+    for index in 0..4 {
+        board.add_list(format!("List {index}"));
+    }
+    board.lists[1].stacked = true;
+    board.lists[3].stacked = true;
+    let mut app = App::new(Workspace::new(board), Some(store));
+    let view = app.view(screen);
+    let [a, b, c, d] = view.panes[..] else {
+        panic!("expected four tiles")
+    };
+    app.fit(&view);
+    let rail = a.resize_height();
+    let start = ((rail.x + rail.w / 2) as u16, view.area.y + rail.y as u16);
+    let end = (start.0, start.1 + 4);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height))?;
+    let mut hits = Vec::new();
+    terminal.draw(|frame| hits = ui::draw(frame, &mut app, &view))?;
+    let buffer = terminal.backend().buffer();
+    let height_arrow = buffer.cell((rail.x as u16, start.1)).unwrap();
+    let width_rail = a.resize();
+    let width_arrow = buffer
+        .cell((width_rail.x as u16, view.area.y + width_rail.y as u16 + 1))
+        .unwrap();
+    assert_eq!(height_arrow.symbol(), "↕");
+    assert_eq!(width_arrow.symbol(), "↔");
+    assert_eq!(height_arrow.fg, width_arrow.fg);
+    assert_eq!(height_arrow.modifier, width_arrow.modifier);
+    assert_eq!(buffer.cell(start).unwrap().symbol(), "┈");
+    assert_eq!(buffer.cell((start.0, start.1 + 1)).unwrap().symbol(), "─");
+    let inactive_rail = c.resize_height();
+    let inactive_start = (inactive_rail.x as u16, view.area.y + inactive_rail.y as u16);
+    assert_eq!(buffer.cell(inactive_start).unwrap().symbol(), "┈");
+    assert!(a.body().bottom() < rail.y);
+    app.mouse = Some(Position::new(inactive_start.0, inactive_start.1));
+    terminal.draw(|frame| hits = ui::draw(frame, &mut app, &view))?;
+    assert_eq!(
+        terminal
+            .backend()
+            .buffer()
+            .cell(inactive_start)
+            .unwrap()
+            .symbol(),
+        "↕"
+    );
+    assert!(!view.can_drag_height(b));
+
+    app.mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), start),
+        &view,
+        &hits,
+        screen,
+    );
+    app.mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), end),
+        &view,
+        &hits,
+        screen,
+    );
+    let preview = app.view(screen);
+    assert_eq!(preview.pane(a.id).unwrap().area.h, a.area.h + 4);
+    assert_eq!(preview.pane(b.id).unwrap().area.h, b.area.h - 4);
+    assert_eq!(preview.pane(c.id).unwrap().area.h, c.area.h);
+    assert_eq!(preview.pane(d.id).unwrap().area.h, d.area.h);
+    assert!(app.board().resize_layout.is_none());
+    app.mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), end),
+        &preview,
+        &hits,
+        screen,
+    );
+    let saved = app.view(screen);
+    assert_eq!(
+        saved.pane(a.id).unwrap().area.bottom(),
+        saved.pane(b.id).unwrap().area.y
+    );
+    assert_eq!(saved.height, view.height);
+    assert_eq!(saved.width, view.width);
+
+    // Subsequent horizontal adjustments and width resets keep the chosen heights.
+    key(&mut app, screen, KeyCode::Char('+'));
+    let resized = app.view(screen);
+    assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w + 4);
+    assert_eq!(resized.pane(a.id).unwrap().area.h, a.area.h + 4);
+    key(&mut app, screen, KeyCode::Char('0'));
+    assert_eq!(app.view(screen).pane(b.id).unwrap().area.h, b.area.h - 4);
+
+    drop(app);
+    let (store, workspace) = Store::open(&path, None)?;
+    let app = App::new(workspace, Some(store));
+    let saved = app.view(screen);
+    assert_eq!(saved.pane(a.id).unwrap().area.h, a.area.h + 4);
+    assert_eq!(saved.pane(b.id).unwrap().area.h, b.area.h - 4);
+    let bigger = app.view(Rect::new(0, 0, 100, 48));
+    assert_eq!(
+        bigger.pane(a.id).unwrap().area.bottom(),
+        bigger.pane(b.id).unwrap().area.y
+    );
+    assert_eq!(bigger.pane(b.id).unwrap().area.bottom(), bigger.height - 1);
+    Ok(())
+}
+
+#[test]
+fn height_dividers_resize_whole_rows_without_changing_columns() {
+    let screen = Rect::new(0, 0, 100, 40);
+    for axis in [Axis::Vertical, Axis::Grid] {
+        let mut board = Board::new(1, "Rows".into());
+        for index in 0..4 {
+            board.add_list(format!("List {index}"));
+        }
+        board.axis = axis;
+        board.lists[1].stacked = true;
+        board.lists[3].stacked = true;
+        let mut app = App::new(Workspace::new(board), None);
+        key(&mut app, screen, KeyCode::Char('+'));
+        let view = app.view(screen);
+        let [a, b, c, d] = view.panes[..] else {
+            panic!("expected two rows")
+        };
+        let rail = a.resize_height();
+        let start = (
+            (rail.x + rail.w / 2) as u16,
+            view.area.y + rail.bottom() as u16,
+        );
+        let end = (start.0, start.1 - 30_u16.min(start.1));
+        app.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), start),
+            &view,
+            &Vec::new(),
+            screen,
+        );
+        app.mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), end),
+            &view,
+            &Vec::new(),
+            screen,
+        );
+        let preview = app.view(screen);
+        for pane in [a, b] {
+            let pane = preview.pane(pane.id).unwrap();
+            assert_eq!(pane.area.h, crate::layout::MIN_LIST_HEIGHT);
+            assert!(pane.scroll_button(true).bottom() < pane.resize_height().y);
+        }
+        for pane in [c, d] {
+            assert_eq!(
+                preview.pane(pane.id).unwrap().area.y,
+                crate::layout::MIN_LIST_HEIGHT - 1
+            );
+            assert_eq!(
+                preview.pane(pane.id).unwrap().area.bottom(),
+                view.height - 1
+            );
+        }
+        for pane in [a, b, c, d] {
+            assert_eq!(preview.pane(pane.id).unwrap().area.x, pane.area.x);
+            assert_eq!(preview.pane(pane.id).unwrap().area.w, pane.area.w);
+        }
+        app.mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), end),
+            &preview,
+            &Vec::new(),
+            screen,
+        );
+        assert_eq!(
+            app.view(screen).pane(a.id).unwrap().area.h,
+            crate::layout::MIN_LIST_HEIGHT
+        );
+        key(&mut app, screen, KeyCode::Char('z'));
+        assert_eq!(app.view(screen).pane(a.id).unwrap().area.h, a.area.h);
+    }
+}
+
+#[test]
+fn mixed_height_stacks_tile_the_entire_scrollable_board() {
+    let screen = Rect::new(0, 0, 100, 24);
+    let mut board = Board::new(1, "Mixed".into());
+    for row in 0..6 {
+        board.add_list(format!("List {row}"));
+    }
+    for index in [2, 4, 5] {
+        board.lists[index].stacked = true;
+    }
+    let mut app = App::new(Workspace::new(board), None);
+    let check = |app: &App| {
+        let view = app.view(screen);
+        assert!(view.height > i32::from(view.area.height));
+        for y in 0..view.height {
+            for x in 0..view.width {
+                assert!(
+                    view.panes.iter().any(|pane| pane.area.contains(x, y)),
+                    "gap at ({x}, {y})"
+                );
+                assert!(
+                    view.panes
+                        .iter()
+                        .filter(|pane| {
+                            x > pane.area.x
+                                && x < pane.area.right()
+                                && y > pane.area.y
+                                && y < pane.area.bottom()
+                        })
+                        .count()
+                        <= 1,
+                    "overlap at ({x}, {y})"
+                );
+            }
+        }
+    };
+    check(&app);
+    key(&mut app, screen, KeyCode::Tab);
+    key(&mut app, screen, KeyCode::Char('+'));
+    check(&app);
+    key(&mut app, screen, KeyCode::Char('c'));
+    check(&app);
+}
+
+#[test]
+fn grid_rows_resize_adjoining_tiles_independently() {
     let screen = Rect::new(0, 0, 100, 30);
     let mut board = Board::new(1, "Grid".into());
     for index in 1..=5 {
@@ -642,22 +1145,56 @@ fn grid_aligns_columns_and_resizes_them_together() {
     assert_eq!(b.area.right(), c.area.x);
     assert_eq!(a.area.bottom(), d.area.y);
     assert_eq!(a.area.x, d.area.x);
-    assert_eq!(b.area.x, e.area.x);
-    assert_eq!(a.area.w, d.area.w);
+    assert_eq!(d.area.right(), e.area.x);
+    assert_eq!(e.area.right(), i32::from(screen.width) - 1);
     assert_eq!(view.adjacent(a.id, 0, 1), Some(d.id));
 
     key(&mut app, screen, KeyCode::Char('+'));
     let resized = app.view(screen);
     assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w + 4);
-    assert_eq!(resized.pane(d.id).unwrap().area.w, a.area.w + 4);
+    assert_eq!(resized.pane(d.id).unwrap().area.w, d.area.w);
     assert_eq!(resized.pane(b.id).unwrap().area.x, b.area.x + 4);
-    assert_eq!(resized.pane(e.id).unwrap().area.x, e.area.x + 4);
-    assert!(resized.horizontal_scroll().is_some());
+    assert_eq!(resized.pane(b.id).unwrap().area.w, b.area.w - 4);
+    assert_eq!(resized.pane(c.id).unwrap().area.x, c.area.x);
+    assert_eq!(resized.pane(e.id).unwrap().area.x, e.area.x);
+    assert!(resized.horizontal_scroll().is_none());
+
+    for _ in 0..3 {
+        key(&mut app, screen, KeyCode::Tab);
+    }
+    assert_eq!(app.focus, Some(d.id));
+    key(&mut app, screen, KeyCode::Char('-'));
+    let resized = app.view(screen);
+    assert_eq!(resized.pane(d.id).unwrap().area.w, d.area.w - 4);
+    assert_eq!(resized.pane(a.id).unwrap().area.w, a.area.w + 4);
+    key(&mut app, screen, KeyCode::Char('0'));
+    assert_eq!(app.board().lists[3].fixed_width, None);
+    assert_eq!(app.view(screen).pane(a.id).unwrap().area.w, a.area.w + 4);
+    assert_eq!(app.view(screen).pane(b.id).unwrap().area.w, b.area.w - 4);
+    key(&mut app, screen, KeyCode::BackTab);
+    key(&mut app, screen, KeyCode::BackTab);
+    key(&mut app, screen, KeyCode::BackTab);
+    assert_eq!(app.focus, Some(a.id));
     key(&mut app, screen, KeyCode::Char('0'));
     assert_eq!(app.view(screen).width, 100);
     let narrow = app.view(Rect::new(0, 0, 34, 18));
     assert!(narrow.panes.iter().all(|pane| pane.area.x == 0));
     assert!(narrow.clamp((0, 100)).1 > 0);
+
+    // Older workspaces may have a manually widened row. Other rows tile the same scrollable width.
+    let current = app.workspace.current();
+    app.workspace.boards[current].lists[0].fixed_width = Some(100);
+    app.workspace.boards[current].resize_layout = None;
+    let overflow = app.view(screen);
+    assert!(overflow.horizontal_scroll().is_some());
+    assert_eq!(
+        overflow.pane(c.id).unwrap().area.right(),
+        overflow.width - 1
+    );
+    assert_eq!(
+        overflow.pane(e.id).unwrap().area.right(),
+        overflow.width - 1
+    );
 }
 
 #[test]

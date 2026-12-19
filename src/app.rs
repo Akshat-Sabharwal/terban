@@ -1,9 +1,9 @@
 use crate::{
     export::Format,
-    layout::{CardLines, CardStack, Pane, View, MIN_TERMINAL},
+    layout::{CardLines, CardStack, Pane, View, CARD_INSET_X, MIN_LIST_HEIGHT, MIN_TERMINAL},
     model::{
         tag_key, Axis, Board, Card, Id, List, Rgb, Settings, Sizing, Status, Store, Tag, Workspace,
-        MAX_TAGS, MIN_WIDTH,
+        DEFAULT_BOARD_TITLE, MAX_TAGS, MIN_WIDTH,
     },
 };
 use crossterm::event::{
@@ -46,6 +46,8 @@ pub enum Action {
     Close,
     Menu(usize),
     NewBoard,
+    RenameBoard(usize),
+    DeleteBoard(usize),
     Pan(i32),
     PanTrack,
 }
@@ -486,6 +488,12 @@ pub enum Drag {
         preview: u16,
         start_pan: i32,
     },
+    Height {
+        list: Id,
+        original: u16,
+        preview: u16,
+        start_pan: i32,
+    },
     Pan {
         grab: i32,
     },
@@ -588,14 +596,17 @@ impl App {
 
     pub fn view(&self, screen: Rect) -> View {
         let mut view = View::new(screen, self.board(), None);
-        if let Some(Gesture {
-            drag: Drag::Width { list, preview, .. },
-            active: true,
-            ..
-        }) = self.gesture
-        {
-            let widths = view.resize_layout(list, preview);
-            view = View::new(screen, self.board(), Some(&widths));
+        if let Some(gesture) = self.gesture.filter(|gesture| gesture.active) {
+            let preview = match gesture.drag {
+                Drag::Width { list, preview, .. } => Some(view.resize_layout(list, preview)),
+                Drag::Height { list, preview, .. } => {
+                    Some(view.resize_height_layout(list, preview))
+                }
+                _ => None,
+            };
+            if let Some(layout) = preview {
+                view = View::new(screen, self.board(), Some(&layout));
+            }
         }
         let focused = self.focused_list();
         for (pane, list) in view.panes.iter().zip(self.board().visible_lists()) {
@@ -603,7 +614,7 @@ impl App {
                 view.stacks.insert(pane.id, CardStack::default());
                 continue;
             }
-            let width = (pane.body().w - 4) as usize;
+            let width = (pane.body().w - 2 * CARD_INSET_X) as usize;
             let draft = self.draft.as_ref().filter(|draft| draft.list == list.id);
             let adding = draft.is_some_and(|draft| draft.card.is_none());
             let visible = self.visible(list.id);
@@ -667,7 +678,7 @@ impl App {
         self.focus = self.focused_list();
         if !matches!(
             self.gesture.map(|gesture| gesture.drag),
-            Some(Drag::Width { .. })
+            Some(Drag::Width { .. } | Drag::Height { .. })
         ) {
             self.pan = view.clamp(self.pan);
         }
@@ -1238,19 +1249,64 @@ impl App {
 
     fn change_width(&mut self, view: &View, id: Id, width: Option<u16>) {
         let mut board = self.board().clone();
-        if view.pane(id).is_some() {
-            for pane in view.resize_members(id) {
-                let list = board.list(pane.id).unwrap();
-                board.lists[list].fixed_width = width;
+        let Some(origin) = view.pane(id).filter(|pane| !pane.collapsed) else {
+            return;
+        };
+        let (members, neighbors) = view.resize_partition(origin);
+        let members: HashSet<_> = members
+            .into_iter()
+            .filter(|pane| !pane.collapsed)
+            .map(|pane| pane.id)
+            .collect();
+        let notice = if let Some(width) = width {
+            let layout = view.resize_layout(id, width);
+            let actual = layout.widths[&id];
+            if actual == origin.area.w as u16 {
+                return;
             }
-            board.resize_layout = width.map(|width| view.resize_layout(id, width));
-            self.commit(
-                board,
-                width.map_or_else(
-                    || "List width · automatic".into(),
-                    |width| format!("List width · {width} columns"),
-                ),
-            );
+            for pane in view.panes.iter().filter(|pane| !pane.collapsed) {
+                let width = layout.widths[&pane.id];
+                if width != pane.area.w as u16 {
+                    let index = board.list(pane.id).unwrap();
+                    let list = &mut board.lists[index];
+                    if members.contains(&pane.id) || list.fixed_width.is_some() {
+                        list.fixed_width = Some(width);
+                    }
+                }
+            }
+            board.resize_layout = Some(layout);
+            format!("List width · {actual} columns")
+        } else {
+            for list in &mut board.lists {
+                if members.contains(&list.id) {
+                    list.fixed_width = None;
+                }
+            }
+            board.resize_layout = board.resize_layout.take().and_then(|mut layout| {
+                if layout.viewport == view.area.width {
+                    layout.widths.retain(|id, _| {
+                        !members.contains(id) && !neighbors.iter().any(|pane| pane.id == *id)
+                    });
+                } else {
+                    layout.widths.clear();
+                }
+                (!layout.widths.is_empty() || !layout.heights.is_empty()).then_some(layout)
+            });
+            "List width · automatic".into()
+        };
+        self.commit(board, notice);
+    }
+
+    fn change_height(&mut self, view: &View, id: Id, height: u16) {
+        let Some(pane) = view.pane(id).filter(|pane| view.can_drag_height(*pane)) else {
+            return;
+        };
+        let layout = view.resize_height_layout(id, height);
+        let actual = layout.heights[&id];
+        if i32::from(actual) != pane.area.h {
+            let mut board = self.board().clone();
+            board.resize_layout = Some(layout);
+            self.commit(board, format!("List height · {actual} rows"));
         }
     }
 
@@ -1520,17 +1576,17 @@ impl App {
             }
             Delete::Board(id) => {
                 let mut workspace = self.workspace.clone();
-                if workspace.boards.len() <= 1 {
-                    self.error("Create another board before deleting this one");
-                    return false;
-                }
                 let Some(index) = workspace.boards.iter().position(|board| board.id == id) else {
                     return false;
                 };
                 let removed = workspace.boards.remove(index);
                 let was_recent = id == workspace.recent;
                 if was_recent {
-                    workspace.recent = workspace.boards[index.min(workspace.boards.len() - 1)].id;
+                    workspace.recent = if workspace.boards.is_empty() {
+                        workspace.add_board(DEFAULT_BOARD_TITLE.into())
+                    } else {
+                        workspace.boards[index.min(workspace.boards.len() - 1)].id
+                    };
                 }
                 if self.save(workspace) {
                     self.deleted_boards.push((index, removed));
@@ -2180,7 +2236,10 @@ impl App {
                 } else {
                     Sizing::Content
                 };
-                board.resize_layout = None;
+                board.resize_layout = board.resize_layout.take().and_then(|mut layout| {
+                    layout.widths.clear();
+                    (!layout.heights.is_empty()).then_some(layout)
+                });
                 let mode = if board.sizing == Sizing::Screen {
                     for list in &mut board.lists {
                         list.fixed_width = None;
@@ -2402,13 +2461,20 @@ impl App {
                 }
                 return;
             }
-            Action::Menu(index) => {
+            Action::Menu(index) | Action::RenameBoard(index) | Action::DeleteBoard(index) => {
                 match &mut self.overlay {
                     Some(Overlay::Boards(row)) => {
                         *row = index;
-                        self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), view);
+                        let code = match action {
+                            Action::RenameBoard(_) => KeyCode::Char('r'),
+                            Action::DeleteBoard(_) => KeyCode::Delete,
+                            _ => KeyCode::Enter,
+                        };
+                        self.key(KeyEvent::new(code, KeyModifiers::NONE), view);
                     }
-                    Some(Overlay::Archive(row)) => *row = index,
+                    Some(Overlay::Archive(row)) if matches!(action, Action::Menu(_)) => {
+                        *row = index
+                    }
                     _ => {}
                 }
                 return;
@@ -2504,6 +2570,22 @@ impl App {
                     self.lists.entry(pane.id).or_default().reveal = true;
                 }
                 self.message = None;
+                if pane.resize_height().contains(x, y) && view.can_drag_height(pane) {
+                    let height = pane.area.h as u16;
+                    self.last_click = None;
+                    self.gesture = Some(Gesture {
+                        drag: Drag::Height {
+                            list: pane.id,
+                            original: height,
+                            preview: height,
+                            start_pan: self.pan.1,
+                        },
+                        start: position,
+                        position,
+                        active: false,
+                    });
+                    return;
+                }
                 if pane.collapse_button().contains(x, y) {
                     self.last_click = None;
                     self.toggle_collapse(pane.id);
@@ -2547,7 +2629,7 @@ impl App {
                 }
                 let drag = if pane.resize().contains(x, y) {
                     let width = pane.area.w as u16;
-                    Some(Drag::Width {
+                    view.can_drag_width(pane).then_some(Drag::Width {
                         list: pane.id,
                         original: width,
                         preview: width,
@@ -2621,6 +2703,8 @@ impl App {
                         !positions_close(gesture.start, position)
                     } else if matches!(gesture.drag, Drag::Width { .. }) {
                         gesture.start.x != position.x
+                    } else if matches!(gesture.drag, Drag::Height { .. }) {
+                        gesture.start.y != position.y
                     } else {
                         gesture.start != position
                     };
@@ -2636,6 +2720,19 @@ impl App {
                                 position.x,
                                 gesture.start.x,
                                 self.pan.0 - *start_pan,
+                            );
+                        }
+                        Drag::Height {
+                            original,
+                            preview,
+                            start_pan,
+                            ..
+                        } => {
+                            *preview = resize_height(
+                                *original,
+                                position.y,
+                                gesture.start.y,
+                                self.pan.1 - *start_pan,
                             );
                         }
                         Drag::Pan { grab } => {
@@ -2668,7 +2765,25 @@ impl App {
                                 self.pan.0 - start_pan,
                             );
                             if width != original {
-                                self.change_width(view, list, Some(width));
+                                let base = View::new(screen, self.board(), None);
+                                self.change_width(&base, list, Some(width));
+                            }
+                        }
+                        Drag::Height {
+                            list,
+                            original,
+                            start_pan,
+                            ..
+                        } => {
+                            let height = resize_height(
+                                original,
+                                position.y,
+                                gesture.start.y,
+                                self.pan.1 - start_pan,
+                            );
+                            if height != original {
+                                let base = View::new(screen, self.board(), None);
+                                self.change_height(&base, list, height);
                             }
                         }
                         Drag::List(id) if gesture.active => {
@@ -2782,6 +2897,34 @@ impl App {
             }
             return false;
         }
+        if let Drag::Height {
+            original,
+            start_pan,
+            ..
+        } = gesture.drag
+        {
+            let y = gesture.position.y;
+            let dy = if y <= view.area.top() {
+                -2
+            } else if y >= view.area.bottom().saturating_sub(1) {
+                2
+            } else {
+                0
+            };
+            let pan = view.clamp((self.pan.0, self.pan.1 + dy));
+            if pan != self.pan {
+                self.pan = pan;
+                if let Some(Gesture {
+                    drag: Drag::Height { preview, .. },
+                    ..
+                }) = &mut self.gesture
+                {
+                    *preview = resize_height(original, y, gesture.start.y, pan.1 - start_pan);
+                }
+                return true;
+            }
+            return false;
+        }
         if matches!(gesture.drag, Drag::Pan { .. } | Drag::Slider(_)) {
             return false;
         }
@@ -2836,6 +2979,11 @@ impl App {
 fn resize_width(original: u16, x: u16, start: u16, pan: i32) -> u16 {
     (i32::from(original) + i32::from(x) - i32::from(start) + pan)
         .clamp(i32::from(MIN_WIDTH), i32::from(u16::MAX)) as u16
+}
+
+fn resize_height(original: u16, y: u16, start: u16, pan: i32) -> u16 {
+    (i32::from(original) + i32::from(y) - i32::from(start) + pan)
+        .clamp(MIN_LIST_HEIGHT, i32::from(u16::MAX)) as u16
 }
 
 fn positions_close(a: Position, b: Position) -> bool {
